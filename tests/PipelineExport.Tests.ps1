@@ -409,7 +409,7 @@ Describe 'Export and version changes' {
             $FilterValues[0]['contoso_name:Like'] -eq 'App.%'
         }
         Should -Invoke Get-DataverseRecord -Times 1 -Exactly -ParameterFilter {
-            $FetchXml -like '*<entity name="queue">*'
+            $null -eq $TableName -and $FetchXml -like '*<entity name="queue">*'
         }
         Should -Invoke Set-DataverseRecordsFolder -Times 1 -Exactly -ParameterFilter {
             $OutputPath -like '*data/settings' -and $withdeletions -and

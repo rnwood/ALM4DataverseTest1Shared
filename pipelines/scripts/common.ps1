@@ -2869,7 +2869,19 @@ function Invoke-AlmDataExport {
     $jobs = @(foreach ($entry in $entries) {
         $entryLabel = "'$($entry.Name)' ($($entry.Path))"
         $parameters = Resolve-AlmDataParameterMap -Parameters $entry.ExportParameters -Context $context -EntryLabel $entryLabel -MapName 'exportParameters'
-        if (-not $parameters.ContainsKey('TableName')) {
+        $hasFetchXml = $false
+        foreach ($key in @($parameters.Keys)) {
+            if ($key -eq 'FetchXml' -and -not [string]::IsNullOrWhiteSpace([string]$parameters[$key])) {
+                $hasFetchXml = $true
+                break
+            }
+        }
+        if ($hasFetchXml) {
+            # Get-DataverseRecord exposes FetchXml in a separate parameter set;
+            # TableName is inferred from the query and cannot be supplied with it.
+            $parameters.Remove('TableName')
+        }
+        elseif (-not $parameters.ContainsKey('TableName')) {
             $parameters['TableName'] = $entry.TableName
         }
         [pscustomobject]@{
