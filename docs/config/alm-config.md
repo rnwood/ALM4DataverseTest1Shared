@@ -214,11 +214,11 @@ organizationSettings = @{
 }
 
 orgDbOrgSettings = @{
-    IsLockDownOfUnmanagedCustomizationEnabled = $false
+    IsLockdownOfUnmanagedCustomizationEnabled = $false
 }
 
 postDeployOrgDbOrgSettings = @{
-    IsLockDownOfUnmanagedCustomizationEnabled = $true
+    IsLockdownOfUnmanagedCustomizationEnabled = $true
 }
 
 powerPlatformSettings = @{
@@ -232,14 +232,20 @@ deployment, and enables Code Apps. The setting keys and types must match the
 target feature's documentation.
 Microsoft lists organization-table columns in the [Organization table reference](https://learn.microsoft.com/en-us/power-apps/developer/data-platform/reference/entities/organization)
 and describes supported setting updates in [Read and update environment settings](https://learn.microsoft.com/en-us/power-apps/developer/data-platform/organization-table).
-For OrgDbOrgSettings, use Microsoft's [environment database settings guidance](https://learn.microsoft.com/en-us/power-platform/admin/environment-database-settings)
-and the [community-maintained settings list](https://github.com/seanmcne/OrgDbOrgSettings/blob/master/mspfedyn_/OrgDbOrgSettings/Solution/WebResources/mspfedyn_/OrgDbOrgSettings/Settings.xml).
-The third-party list may not include newer settings; verify each name and its type
-against current feature guidance before using it.
+For OrgDbOrgSettings, setup uses the [community-maintained settings XML](https://github.com/seanmcne/OrgDbOrgSettings/blob/master/mspfedyn_/OrgDbOrgSettings/Solution/WebResources/mspfedyn_/OrgDbOrgSettings/Settings.xml)
+as its maintained catalog, maps its organization-attribute entries to
+`organizationSettings`, adds newer settings validated against current
+environments, and excludes entries that current environments reject. Setup also
+supplements the catalog with the writable property set from the DEV environment
+at runtime. Use Microsoft's [environment database settings guidance](https://learn.microsoft.com/en-us/power-platform/admin/environment-database-settings)
+as an additional reference. The third-party list may not include newer settings;
+verify each name and its type against current feature guidance before using it.
 
-The Power Platform API doesn't provide a complete catalog of environment-setting
-names. To discover a name, change the setting manually in PPAC and inspect the
-request and payload in your browser's developer tools Network tab. See Microsoft's
+Setup reads the current Power Platform environment-management settings from the
+DEV environment at runtime; unavailable or unsupported settings are therefore
+not fabricated by setup. To discover a name that is not currently returned by
+DEV, change the setting manually in PPAC and inspect the request and payload in
+your browser's developer tools Network tab. See Microsoft's
 [Environment Management Settings API](https://learn.microsoft.com/en-us/rest/api/power-platform/environmentmanagement/environment-management-settings)
 and [EnvironmentManagementSetting model reference](https://learn.microsoft.com/en-us/dotnet/api/microsoft.powerplatform.management.models.environmentmanagementsetting?view=power-platform-latest)
 and [Power Platform API authentication guidance](https://learn.microsoft.com/en-us/power-platform/admin/programmability-authentication-v2).
@@ -513,6 +519,19 @@ mapping `buildCommand` entries, so make sure version changes for generated
 solution content are made in source or are otherwise visible to EXPORT.
 
 ### Configuration Data
+
+### Organization and Power Platform settings
+
+The setup applications can manage organization-table columns, `OrgDbOrgSettings`
+and Power Platform environment-management settings through the six setting maps:
+`organizationSettings`, `postDeployOrganizationSettings`, `orgDbOrgSettings`,
+`postDeployOrgDbOrgSettings`, `powerPlatformSettings`, and
+`postDeployPowerPlatformSettings`. Values can be static, trusted scriptblocks, or
+strings containing `$(ENV_VAR)` placeholders.
+Placeholders may be embedded in a larger value. Deployment fails when a referenced
+environment variable is missing; an existing empty variable is accepted.
+
+See the task-focused [organization and Power Platform settings setup guide](../setup/configuration-settings.md).
 
 Use `data` to version small, intentional sets of configuration or reference records
 with your solutions. EXPORT writes each entry to a folder of JSON files, BUILD packages
