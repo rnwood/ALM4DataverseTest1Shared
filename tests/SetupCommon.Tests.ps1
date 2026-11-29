@@ -109,6 +109,8 @@ Describe 'Configuration settings runtime catalog' {
         }
         ($catalog | Where-Object { $_.Type -eq 'organizationSettings' -and $_.Name -eq 'maxrecordsforexporttoexcel' }).ValueType |
             Should -Be 'Number'
+        ($catalog | Where-Object { $_.Type -eq 'organizationSettings' -and $_.Name -eq 'maxuploadfilesize' }).ValueType |
+            Should -Be 'Integer'
         ($catalog | Where-Object Name -eq 'IsLinkToFabricEnabled').Type | Should -Be 'orgDbOrgSettings'
         ($catalog | Where-Object Name -eq 'SearchAndCopilotIndexMode').ValueType | Should -Be 'Integer'
     }

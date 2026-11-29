@@ -21,6 +21,7 @@ function Merge-SetupConfigurationSettingCatalog {
     #>
     [CmdletBinding()]
     [OutputType([System.Array])]
+    [OutputType([object[]])]
     param(
         [Parameter()][AllowNull()][object[]]$Catalog,
         [Parameter()][AllowNull()][object[]]$Additional
@@ -51,6 +52,7 @@ function Get-SetupConfigurationSettingCatalog {
     #>
     [CmdletBinding()]
     [OutputType([System.Array])]
+    [OutputType([object[]])]
     param()
 
     $entries = @(
@@ -58,6 +60,7 @@ function Get-SetupConfigurationSettingCatalog {
         # lowercase logical names the settings cmdlet resolves.
         [pscustomobject]@{ Type = 'organizationSettings'; Name = 'iscustomcontrolsincanvasappsenabled'; ValueType = 'Boolean'; DefaultValue = $null; Description = 'Enables custom controls in canvas apps.' }
         [pscustomobject]@{ Type = 'organizationSettings'; Name = 'isemailmonitoringallowed'; ValueType = 'Boolean'; DefaultValue = $null; Description = 'Allows email monitoring for the organization when Email Engagement is available.' }
+        [pscustomobject]@{ Type = 'organizationSettings'; Name = 'maxuploadfilesize'; ValueType = 'Integer'; DefaultValue = $null; Description = 'Maximum size in bytes of a file that can be uploaded.' }
 
         # OrgDbOrgSettings introduced after the community XML was last updated. Keep
         # these in sync with the current environment when validating the catalog.
@@ -159,6 +162,7 @@ function Get-SetupConfigurationSettingOrganizationEntries {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Returns runtime catalog entries for organization settings.')]
     [CmdletBinding()]
     [OutputType([System.Array])]
+    [OutputType([object[]])]
     param(
         [Parameter()][AllowNull()][object[]]$AttributeMetadata,
         [Parameter()][AllowNull()][object]$Values
