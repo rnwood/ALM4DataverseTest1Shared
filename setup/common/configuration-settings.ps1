@@ -294,6 +294,7 @@ function Get-SetupConfigurationSettingValueGuidance {
         }
         'An empty string is valid when no value is required.'
         'Use $(ENV_VAR) as the whole value or inside text to resolve it per environment.'
+        'Add a Liquid filter for transforms, for example $(LINK | url_encode) or $(OPTIONAL | default: ''fallback'').'
     )
 }
 
@@ -406,7 +407,7 @@ function Invoke-SetupConfigurationSettingsEditor {
     .DESCRIPTION
         The property picker is searchable and shows catalog metadata in guidance.
         Existing values are the DEV defaults when available; values can contain
-        $(ENV_VAR) placeholders for per-environment values.
+        $(ENV_VAR) or $(ENV_VAR | filter) placeholders for per-environment values.
     #>
     [CmdletBinding()]
     param(
@@ -492,7 +493,8 @@ function Invoke-SetupConfigurationSettingsEditor {
         $selection = Select-FromMenu -Title 'Manage organization and Power Platform settings' -Items $rows -PromptGuidanceLines @(
             'Settings apply before deployment unless their postDeploy map is selected.',
             'Use $(ENV_VAR) inside a value to resolve it per environment.',
-            'The environment variable must exist at deployment time; an existing empty value is allowed.'
+            'Add a Liquid filter for transforms, for example $(LINK | url_encode).',
+            'The environment variable must exist at deployment time; an existing empty value is allowed unless a default filter is used.'
         ) -PromptGuidanceDocRelativePath $HelpDocRelativePath -PromptGuidanceRef $HelpRef
         if ($null -eq $selection) { return $settings }
 
