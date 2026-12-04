@@ -51,7 +51,7 @@ runs:
       env:
         ALM_SHARED_TEMPLATE_VERSION: ${{ inputs.shared-template-version }}
       run: |
-        & "$env:GITHUB_ACTION_PATH/../common/validate-caller-version.ps1" -ActualVersion $env:ALM_SHARED_TEMPLATE_VERSION
+        & "${{ github.action_path }}/../common/validate-caller-version.ps1" -ActualVersion $env:ALM_SHARED_TEMPLATE_VERSION
 
     # Resolve/validate branch, BUILD identity and promotion mode before credentials
     # or artifact execution. A retained Release may outlive its Actions run.
@@ -67,7 +67,7 @@ runs:
         INPUT_CALLER_INPUTS_JSON: ${{ inputs.caller-inputs-json }}
         GITHUB_TOKEN: ${{ github.token }}
       run: |
-        & "$env:GITHUB_ACTION_PATH/../common/resolve-deployment.ps1"
+        & "${{ github.action_path }}/../common/resolve-deployment.ps1"
 
     # Manual promotion checks existence of the predecessor's per-build success tag.
     # Approval mode emits no required gate and relies on the caller's job environment.
@@ -191,12 +191,12 @@ runs:
         SELECTED_SECRETS_JSON: ${{ inputs.secrets-json }}
         RESOLVED_ENVIRONMENT_NAME: ${{ inputs.environment-name }}
       run: |
-        & "$env:GITHUB_ACTION_PATH/../common/resolve-prefixed-env.ps1"
+        & "${{ github.action_path }}/../common/resolve-prefixed-env.ps1"
 
     - name: Validate authentication inputs
       shell: pwsh
       run: |
-        & "$env:GITHUB_ACTION_PATH/../common/validate-auth.ps1" -RequireServiceAccount
+        & "${{ github.action_path }}/../common/validate-auth.ps1" -RequireServiceAccount
 
     # A supplied secret uses mapper-produced credentials; otherwise use OIDC.
     - name: Log in to Azure
@@ -209,6 +209,20 @@ runs:
         creds: ${{ env.ALM_AZURE_CREDENTIALS || '' }}
         allow-no-subscriptions: true
         enable-AzPSSession: true
+
+    - name: Prepare Azure workload identity token for SharePoint PnP
+      if: env.AZURE_CLIENT_SECRET == ''
+      shell: pwsh
+      env:
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: ${{ env.ACTIONS_ID_TOKEN_REQUEST_TOKEN }}
+        ACTIONS_ID_TOKEN_REQUEST_URL: ${{ env.ACTIONS_ID_TOKEN_REQUEST_URL }}
+      run: |
+        $tokenPath = Join-Path $env:RUNNER_TEMP 'azure-federated-token'
+        $response = Invoke-RestMethod `
+          -Uri "$env:ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" `
+          -Headers @{ Authorization = "Bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN" }
+        Set-Content -LiteralPath $tokenPath -Value $response.value -NoNewline
+        "AZURE_FEDERATED_TOKEN_FILE=$tokenPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
     # Package-bundled scripts and the default Dataverse connection share one process.
     # Expand connection-reference JSON into the variable names deploy.ps1 consumes.

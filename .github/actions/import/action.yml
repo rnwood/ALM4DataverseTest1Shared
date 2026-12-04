@@ -33,7 +33,7 @@ runs:
       env:
         ALM_SHARED_TEMPLATE_VERSION: ${{ inputs.shared-template-version }}
       run: |
-        & "$env:GITHUB_ACTION_PATH/../common/validate-caller-version.ps1" -ActualVersion $env:ALM_SHARED_TEMPLATE_VERSION
+        & "${{ github.action_path }}/../common/validate-caller-version.ps1" -ActualVersion $env:ALM_SHARED_TEMPLATE_VERSION
 
     # self is the source/configuration tree; implementation is taken from this action.
     - name: Checkout source code
@@ -48,9 +48,9 @@ runs:
       shell: pwsh
       working-directory: ${{ github.workspace }}/self
       run: |
-        & "$env:GITHUB_ACTION_PATH/../../../pipelines/scripts/resolvedependencycache.ps1" `
-          -BaseDirectory "$env:GITHUB_WORKSPACE/self" `
-          -AlmScriptsRoot "$env:GITHUB_ACTION_PATH/../../../pipelines/scripts"
+        & "${{ github.action_path }}/../../../pipelines/scripts/resolvedependencycache.ps1" `
+          -BaseDirectory "${{ github.workspace }}/self" `
+          -AlmScriptsRoot "${{ github.action_path }}/../../../pipelines/scripts"
 
     - name: Cache PowerShell modules
       if: steps.dependency-cache.outputs.module_cache_enabled == 'true'
@@ -76,13 +76,13 @@ runs:
         SELECTED_SECRETS_JSON: ${{ inputs.secrets-json }}
         RESOLVED_ENVIRONMENT_NAME: ${{ inputs.environment-name != '' && inputs.environment-name || format('Dev-{0}', github.ref_name) }}
       run: |
-        & "$env:GITHUB_ACTION_PATH/../common/resolve-prefixed-env.ps1"
+        & "${{ github.action_path }}/../common/resolve-prefixed-env.ps1"
 
     # Unlike export, import runs deployment/process activation and needs a service UPN.
     - name: Validate authentication inputs
       shell: pwsh
       run: |
-        & "$env:GITHUB_ACTION_PATH/../common/validate-auth.ps1" -RequireServiceAccount
+        & "${{ github.action_path }}/../common/validate-auth.ps1" -RequireServiceAccount
 
     # Empty client secret selects OIDC; otherwise consume the mapper's credentials.
     - name: Log in to Azure
@@ -94,6 +94,20 @@ runs:
         tenant-id: ${{ env.AZURE_CLIENT_SECRET == '' && env.AZURE_TENANT_ID || '' }}
         creds: ${{ env.ALM_AZURE_CREDENTIALS || '' }}
         allow-no-subscriptions: true
+
+    - name: Prepare Azure workload identity token for SharePoint PnP
+      if: env.AZURE_CLIENT_SECRET == ''
+      shell: pwsh
+      env:
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: ${{ env.ACTIONS_ID_TOKEN_REQUEST_TOKEN }}
+        ACTIONS_ID_TOKEN_REQUEST_URL: ${{ env.ACTIONS_ID_TOKEN_REQUEST_URL }}
+      run: |
+        $tokenPath = Join-Path $env:RUNNER_TEMP 'azure-federated-token'
+        $response = Invoke-RestMethod `
+          -Uri "$env:ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" `
+          -Headers @{ Authorization = "Bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN" }
+        Set-Content -LiteralPath $tokenPath -Value $response.value -NoNewline
+        "AZURE_FEDERATED_TOKEN_FILE=$tokenPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
     # Expand connection-reference JSON for deploy.ps1, then retain loaded modules/
     # default connection within one process. Import builds (including enabled
@@ -109,8 +123,8 @@ runs:
           }
         }
 
-        & "$env:GITHUB_ACTION_PATH/../../../pipelines/scripts/installdependencies.ps1" -ForBuild
-        & "$env:GITHUB_ACTION_PATH/../../../pipelines/scripts/connect.ps1" -Url $env:DATAVERSE_URL
-        & "$env:GITHUB_ACTION_PATH/../../../pipelines/scripts/import.ps1" `
-          -SourceDirectory "$env:GITHUB_WORKSPACE/self" `
+        & "${{ github.action_path }}/../../../pipelines/scripts/installdependencies.ps1" -ForBuild
+        & "${{ github.action_path }}/../../../pipelines/scripts/connect.ps1" -Url $env:DATAVERSE_URL
+        & "${{ github.action_path }}/../../../pipelines/scripts/import.ps1" `
+          -SourceDirectory "${{ github.workspace }}/self" `
           -ArtifactStagingDirectory "${{ runner.temp }}/import-staging"

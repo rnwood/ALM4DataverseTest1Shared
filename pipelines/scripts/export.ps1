@@ -16,11 +16,6 @@
     to allow for custom pre- and post-export actions. Declarative data entries are
     exported after solutions are unpacked and versioned, before the postExport hook.
 
-    Each classicPowerPagesSites entry is downloaded with pac pages download after the
-    solutions. The download updates .portalconfig/manifest.yml (the record of deleted site
-    content) and the per-environment .portalconfig/<host>-manifest.yml; commit both so
-    later exports detect deletions, and keep the deployment-profiles folder, which PAC
-    does not write.
     Inline mappings redirect unpacked components to their configured source paths
     without running buildCommand entries. Old/new comparison packages use the same
     mappings; Git change detection includes mapped source paths inside the repository.
@@ -86,6 +81,17 @@ Write-Host "##[section]Exporting Solutions from $EnvironmentName"
 $solutionsConfig = Get-AlmConfig -BaseDirectory $SourceDirectory -LogConfig:$false
 # Validate declarative data before exporting solutions.
 $null = @(Get-AlmDataEntry -Config $solutionsConfig)
+$sharePointPnpSets = @(Get-AlmSharePointPnpConfiguration -Config $solutionsConfig -BaseDirectory $SourceDirectory)
+$exportableSharePointPnpSets = @($sharePointPnpSets | Where-Object Export)
+foreach ($set in $exportableSharePointPnpSets) {
+    $siteUrl = [Environment]::GetEnvironmentVariable($set.SiteUrlEnvironmentVariable)
+    if ([string]::IsNullOrWhiteSpace($siteUrl)) {
+        throw "SharePoint PnP set '$($set.Name)' requires non-empty environment variable '$($set.SiteUrlEnvironmentVariable)' for EXPORT."
+    }
+}
+if ($exportableSharePointPnpSets.Count -gt 0) {
+    Invoke-AlmSharePointPnpExport -Sets $sharePointPnpSets -SourceDirectory $SourceDirectory
+}
 $exportSettings = Get-AlmExportSetting -Config $solutionsConfig
 $exportConnection = Get-DataverseConnection -GetDefault
 $solutionNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -381,15 +387,6 @@ if ($null -ne $exportPipeline) {
     else { Set-DataverseConnectionAsDefault -Clear }
     $solutionHookResults = $exportPipeline.SolutionHookResults
     $parallelExportSolutionHookResults = $exportPipeline.ParallelExportSolutionHookResults
-}
-# Classic Power Pages sites are downloaded after the solutions so the site content
-# matches the customizations just exported, and before data and postExport so hooks
-# can review the downloaded files.
-$classicPowerPagesSites = @(Get-AlmClassicPowerPagesSite -Config $solutionsConfig -BaseDirectory $SourceDirectory -AllowMissingPath)
-foreach ($classicSite in $classicPowerPagesSites) {
-    Write-Host "##[group]Downloading classic Power Pages site '$($classicSite.Name)'"
-    Export-ClassicPowerPagesSite -Site $classicSite -EnvironmentUrl $env:DATAVERSE_URL
-    Write-Host "##[endgroup]"
 }
 # Declarative configuration data runs before postExport so hooks can review or
 # post-process the generated JSON folders in the same EXPORT run.

@@ -313,6 +313,122 @@ function Get-AlmConfig {
     return $config
 }
 
+function Get-AlmSharePointPnpConfiguration {
+    <#
+    .SYNOPSIS
+        Validates SharePoint PnP template sets and optionally resolves target URLs.
+    #>
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Config,
+        [Parameter(Mandatory)][string]$BaseDirectory,
+        [Parameter()][switch]$RequireSiteUrls,
+        [Parameter()][switch]$RequirePaths
+    )
+
+    if (-not $Config.Contains('sharepointpnp') -or $null -eq $Config.sharepointpnp) {
+        return @()
+    }
+    $definition = $Config.sharepointpnp
+    if ($definition -isnot [System.Collections.IDictionary]) {
+        throw 'sharepointpnp must be a hashtable.'
+    }
+    $defaultVariable = if ($definition.Contains('siteUrlEnvironmentVariable') -and -not [string]::IsNullOrWhiteSpace([string]$definition.siteUrlEnvironmentVariable)) {
+        [string]$definition.siteUrlEnvironmentVariable
+    } else { 'SHAREPOINT_SITE_URL' }
+    if ($defaultVariable -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
+        throw 'sharepointpnp.siteUrlEnvironmentVariable must be a valid process environment variable name.'
+    }
+    $sets = @()
+    if ($definition.Contains('sets')) {
+        $sets = @($definition.sets)
+    }
+    if ($sets -is [System.Collections.IDictionary] -or $sets -isnot [System.Collections.IEnumerable] -or $sets -is [string]) {
+        throw 'sharepointpnp.sets must be an array of hashtables.'
+    }
+    $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $result = [System.Collections.Generic.List[object]]::new()
+    $index = 0
+    foreach ($set in @($sets)) {
+        $index++
+        if ($set -isnot [System.Collections.IDictionary]) { throw "sharepointpnp.sets[$index] must be a hashtable." }
+        $name = [string]$set['name']
+        $path = [string]$set['path']
+        if ([string]::IsNullOrWhiteSpace($name) -or $name -in @('.', '..') -or $name -match '[\\/:*?"<>|]' -or -not $names.Add($name)) { throw "sharepointpnp.sets[$index] must have a unique, safe filename-compatible name." }
+        if ([string]::IsNullOrWhiteSpace($path) -or [System.IO.Path]::IsPathRooted($path)) { throw "SharePoint PnP set '$name' path must be a non-empty repository-relative path." }
+        $variable = if ($set.Contains('siteUrlEnvironmentVariable') -and -not [string]::IsNullOrWhiteSpace([string]$set.siteUrlEnvironmentVariable)) { [string]$set.siteUrlEnvironmentVariable } else { $defaultVariable }
+        if ($variable -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { throw "SharePoint PnP set '$name' has an invalid site URL environment variable name." }
+        $export = if ($set.Contains('export')) { $set.export } else { $true }
+        if ($export -isnot [bool]) { throw "SharePoint PnP set '$name' export must be a Boolean." }
+        $basePath = [System.IO.Path]::GetFullPath($BaseDirectory)
+        $fullPath = [System.IO.Path]::GetFullPath((Join-Path $basePath $path))
+        $relativePath = [System.IO.Path]::GetRelativePath($basePath, $fullPath)
+        if ([System.IO.Path]::IsPathRooted($relativePath) -or $relativePath -eq '..' -or $relativePath.StartsWith("..$([System.IO.Path]::DirectorySeparatorChar)", [StringComparison]::Ordinal)) { throw "SharePoint PnP set '$name' path must remain inside the repository." }
+        if ($RequirePaths -and -not (Test-Path -LiteralPath $fullPath -PathType Container)) { throw "SharePoint PnP set '$name' path was not found: $fullPath" }
+        $siteUrl = $null
+        if ($RequireSiteUrls) {
+            $siteUrl = [Environment]::GetEnvironmentVariable($variable)
+            if ([string]::IsNullOrWhiteSpace($siteUrl)) { throw "SharePoint PnP set '$name' requires non-empty environment variable '$variable'." }
+            $parsedUrl = $null
+            if (-not [Uri]::TryCreate($siteUrl, [UriKind]::Absolute, [ref]$parsedUrl) -or $parsedUrl.Scheme -ne 'https') { throw "SharePoint PnP set '$name' environment variable '$variable' must contain an absolute https URL." }
+        }
+        $result.Add([pscustomobject]@{ Name = $name; Path = $path; SiteUrlEnvironmentVariable = $variable; SiteUrl = $siteUrl; Export = [bool]$export })
+    }
+    return @($result)
+}
+
+function Connect-AlmSharePointPnpSite {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$SiteUrl)
+
+    if ($null -eq (Get-Command Connect-PnPOnline -ErrorAction SilentlyContinue)) {
+        throw "SharePoint PnP requires the PnP.PowerShell module. Add 'PnP.PowerShell' to scriptDependencies in alm-config.psd1."
+    }
+    $federatedTokenFile = [Environment]::GetEnvironmentVariable('AZURE_FEDERATED_TOKEN_FILE')
+    if ([string]::IsNullOrWhiteSpace($federatedTokenFile) -or -not (Test-Path -LiteralPath $federatedTokenFile -PathType Leaf)) {
+        throw 'SharePoint PnP requires Azure workload identity federation. Set AZURE_FEDERATED_TOKEN_FILE together with AZURE_CLIENT_ID and AZURE_TENANT_ID before EXPORT or DEPLOY.'
+    }
+    Connect-PnPOnline -Url $SiteUrl -AzureADWorkloadIdentity
+}
+
+function Invoke-AlmSharePointPnpExport {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object[]]$Sets,
+        [Parameter(Mandatory)][string]$SourceDirectory
+    )
+
+    foreach ($set in @($Sets | Where-Object Export)) {
+        Connect-AlmSharePointPnpSite -SiteUrl ([Environment]::GetEnvironmentVariable($set.SiteUrlEnvironmentVariable))
+        $setPath = Join-Path $SourceDirectory $set.Path
+        New-Item -ItemType Directory -Path $setPath -Force | Out-Null
+        $outputPath = Join-Path $setPath "$($set.Name).xml"
+        Write-Host "Exporting SharePoint PnP template set '$($set.Name)'"
+        Get-PnPSiteTemplate -Out $outputPath -Handlers All -Force
+    }
+}
+
+function Invoke-AlmSharePointPnpDeploy {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object[]]$Sets,
+        [Parameter(Mandatory)][string]$BaseDirectory
+    )
+
+    foreach ($set in @($Sets)) {
+        Connect-AlmSharePointPnpSite -SiteUrl $set.SiteUrl
+        $templates = @(Get-ChildItem -LiteralPath (Join-Path $BaseDirectory $set.Path) -Filter '*.xml' -File | Sort-Object Name)
+        if ($templates.Count -eq 0) {
+            throw "SharePoint PnP template set '$($set.Name)' contains no XML template files at '$(Join-Path $BaseDirectory $set.Path)'."
+        }
+        foreach ($template in $templates) {
+            Write-Host "Applying SharePoint PnP template '$($template.Name)' from set '$($set.Name)'"
+            Invoke-PnPSiteTemplate -Path $template.FullName
+        }
+    }
+}
+
 function Get-AlmModuleConfiguration {
     <#
     .SYNOPSIS
@@ -2062,71 +2178,6 @@ function Get-CodeAppRuntimeManifest {
     }
 }
 
-function Resolve-SolutionProjectPath {
-    <#
-    .SYNOPSIS
-        Resolves a solution's repository-relative project directories.
-    .DESCRIPTION
-        Shared by codeApps and codeSites. The setting accepts one path or an array,
-        and every path must be a relative, existing directory that stays inside the
-        repository without linked or reparse components.
-    .PARAMETER PropertyName
-        Solution setting being resolved; used in error messages.
-    .PARAMETER Description
-        Human-readable project kind used when a directory is missing.
-    #>
-    param(
-        [Parameter(Mandatory = $true)]
-        [hashtable]$Solution,
-
-        [Parameter(Mandatory = $true)]
-        [string]$BaseDirectory,
-
-        [Parameter(Mandatory = $true)]
-        [string]$PropertyName,
-
-        [Parameter(Mandatory = $true)]
-        [string]$Description
-    )
-
-    if (-not $Solution.ContainsKey($PropertyName) -or $null -eq $Solution[$PropertyName]) {
-        return @()
-    }
-
-    $configuredPaths = $Solution[$PropertyName]
-    if ($configuredPaths -is [string]) {
-        $configuredPaths = @($configuredPaths)
-    }
-    elseif ($configuredPaths -isnot [array]) {
-        throw "Solution '$($Solution.name)' $PropertyName must be a path or an array of paths."
-    }
-
-    $basePath = [System.IO.Path]::GetFullPath($BaseDirectory)
-    $basePrefix = $basePath.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
-    $resolvedPaths = @()
-
-    foreach ($configuredPath in $configuredPaths) {
-        if ($configuredPath -isnot [string] -or [string]::IsNullOrWhiteSpace($configuredPath)) {
-            throw "Solution '$($Solution.name)' $PropertyName entries must be non-empty relative paths."
-        }
-        if ([System.IO.Path]::IsPathRooted($configuredPath) -or $configuredPath -split '[/\\]' -contains '..') {
-            throw "Solution '$($Solution.name)' $PropertyName path '$configuredPath' must stay within the repository."
-        }
-
-        $resolvedPath = [System.IO.Path]::GetFullPath((Join-Path $basePath $configuredPath))
-        if (-not $resolvedPath.StartsWith($basePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Solution '$($Solution.name)' $PropertyName path '$configuredPath' must stay within the repository."
-        }
-        if (-not (Test-Path -LiteralPath $resolvedPath -PathType Container)) {
-            throw "$Description directory '$configuredPath' for solution '$($Solution.name)' does not exist under '$basePath'."
-        }
-
-        $resolvedPaths += Assert-CodeAppPathHasNoReparsePoint -BaseDirectory $basePath -Path $resolvedPath
-    }
-
-    return $resolvedPaths
-}
-
 function Get-SolutionCodeAppPath {
     param(
         [Parameter(Mandatory = $true)]
@@ -2136,543 +2187,42 @@ function Get-SolutionCodeAppPath {
         [string]$BaseDirectory
     )
 
-    return @(Resolve-SolutionProjectPath -Solution $Solution -BaseDirectory $BaseDirectory -PropertyName 'codeApps' -Description 'Code app')
-}
-
-function Get-SolutionCodeSitePath {
-    <#
-    .SYNOPSIS
-        Resolves a solution's Power Pages code site project directories.
-    .DESCRIPTION
-        Same path rules as codeApps. Each project is validated further by
-        Get-CodeSiteRuntimeManifest when BUILD or DEPLOY needs its content.
-    #>
-    param(
-        [Parameter(Mandatory = $true)]
-        [hashtable]$Solution,
-
-        [Parameter(Mandatory = $true)]
-        [string]$BaseDirectory
-    )
-
-    return @(Resolve-SolutionProjectPath -Solution $Solution -BaseDirectory $BaseDirectory -PropertyName 'codeSites' -Description 'Code site')
-}
-
-function Get-CodeSiteRuntimeManifest {
-    <#
-    .SYNOPSIS
-        Resolves the safe deployment inputs of a Power Pages SPA code site.
-    .DESCRIPTION
-        Reads powerpages.config.json for siteName and compiledPath, then lists the
-        compiled files that BUILD copies to the artifact and DEPLOY uploads with
-        pac pages upload-code-site. Source, dependencies and linked paths are not
-        deployment inputs; secret-like file names in the compiled output fail
-        the same way as for Code Apps. Set -AllowMissingOutput before BUILD runs
-        the project's build, when the output folder may not exist yet.
-    .PARAMETER CodeSitePath
-        Code site project directory containing powerpages.config.json.
-    .OUTPUTS
-        Object with the parsed configuration, SiteName, CompiledPath (relative),
-        CompiledRoot and CompiledFiles.
-    #>
-    [OutputType([pscustomobject])]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$CodeSitePath,
-        [switch]$AllowMissingOutput
-    )
-
-    $projectRoot = [System.IO.Path]::GetFullPath($CodeSitePath)
-    if (-not (Test-Path -LiteralPath $projectRoot -PathType Container)) {
-        throw "Code site directory '$CodeSitePath' was not found."
-    }
-    $rootItem = Get-Item -LiteralPath $projectRoot -Force
-    if (($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Code site '$CodeSitePath' cannot be a linked or reparse directory."
-    }
-
-    $configPath = Join-Path $projectRoot 'powerpages.config.json'
-    if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
-        throw "Code site '$CodeSitePath' must contain powerpages.config.json."
-    }
-    $configItem = Get-Item -LiteralPath $configPath -Force
-    if (($configItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Code site '$CodeSitePath' powerpages.config.json cannot be a linked or reparse file."
-    }
-    try {
-        $siteConfig = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json -AsHashtable
-    }
-    catch {
-        throw "Code site '$CodeSitePath' powerpages.config.json is invalid JSON. $($_.Exception.Message)"
-    }
-
-    $siteName = [string]$siteConfig.siteName
-    if ([string]::IsNullOrWhiteSpace($siteName)) {
-        throw "Code site '$CodeSitePath' must define siteName in powerpages.config.json."
-    }
-    $compiledPath = [string]$siteConfig.compiledPath
-    if ([string]::IsNullOrWhiteSpace($compiledPath)) {
-        throw "Code site '$siteName' must define compiledPath in powerpages.config.json."
-    }
-    if ([System.IO.Path]::IsPathRooted($compiledPath) -or $compiledPath -split '[/\\]' -contains '..') {
-        throw "Code site '$siteName' compiledPath '$compiledPath' must stay within its project directory."
-    }
-
-    $compiledRoot = [System.IO.Path]::GetFullPath((Join-Path $projectRoot $compiledPath))
-    $projectPrefix = $projectRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar) +
-        [System.IO.Path]::DirectorySeparatorChar
-    if (-not $compiledRoot.StartsWith($projectPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Code site '$siteName' compiledPath '$compiledPath' does not resolve to a directory inside the project."
-    }
-    $null = Assert-CodeAppPathHasNoReparsePoint -BaseDirectory $projectRoot -Path $compiledRoot
-
-    $compiledFiles = @()
-    if (-not (Test-Path -LiteralPath $compiledRoot -PathType Container)) {
-        if (-not $AllowMissingOutput) {
-            throw "Code site '$siteName' compiled output '$compiledPath' was not found. Run the project's build first."
-        }
-    }
-    else {
-        $items = @(Get-ChildItem -LiteralPath $compiledRoot -Recurse -Force)
-        foreach ($item in $items) {
-            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "Code site '$siteName' compiled output contains a linked or reparse path '$($item.FullName)'."
-            }
-        }
-        $compiledFiles = @(
-            foreach ($file in ($items | Where-Object { -not $_.PSIsContainer })) {
-                $relativePath = [System.IO.Path]::GetRelativePath($compiledRoot, $file.FullName)
-                $segments = $relativePath -split '[/\\]'
-                if ($segments -contains 'node_modules' -or $segments -contains '.git') {
-                    throw "Code site '$siteName' compiled output contains a dependency or Git path '$relativePath'."
-                }
-                if (Test-CodeAppRuntimeFileName -Name $relativePath) {
-                    throw "Code site '$siteName' compiled output contains an unsafe runtime file '$relativePath'."
-                }
-                [pscustomobject]@{ FilePath = $file.FullName; RelativePath = $relativePath }
-            }
-        )
-        if (-not $AllowMissingOutput -and $compiledFiles.Count -eq 0) {
-            throw "Code site '$siteName' compiled output '$compiledPath' contains no files."
-        }
-    }
-
-    return [pscustomobject]@{
-        ProjectRoot    = $projectRoot
-        ConfigPath     = $configPath
-        SiteConfig     = $siteConfig
-        SiteName       = $siteName
-        CompiledPath   = [System.IO.Path]::GetRelativePath($projectRoot, $compiledRoot)
-        CompiledRoot   = $compiledRoot
-        CompiledFiles  = $compiledFiles
-    }
-}
-
-function Get-AlmClassicPowerPagesSite {
-    <#
-    .SYNOPSIS
-        Validates classicPowerPagesSites and returns normalized site definitions.
-    .DESCRIPTION
-        Classic sites are Power Pages sites whose content is exchanged with
-        pac pages download and pac pages upload (standard data model by default).
-        Names are unique case-insensitively. Each path is repository-relative and
-        must not cross a linked or reparse component. EXPORT passes -AllowMissingPath
-        because the first download creates the folder; BUILD and DEPLOY require it.
-    .PARAMETER Config
-        Merged alm-config.psd1 hashtable.
-    .PARAMETER BaseDirectory
-        Repository root (SourceDirectory) or artifact root that contains the site folders.
-    .OUTPUTS
-        Objects with Name, RelativePath, Path, WebsiteId, ModelVersion and
-        DeploymentProfiles (environment name to profile name).
-    #>
-    [OutputType([pscustomobject])]
-    param(
-        [Parameter(Mandatory = $true)]
-        [System.Collections.IDictionary]$Config,
-        [Parameter(Mandatory = $true)]
-        [string]$BaseDirectory,
-        [switch]$AllowMissingPath
-    )
-
-    if (-not $Config.Contains('classicPowerPagesSites') -or $null -eq $Config['classicPowerPagesSites']) {
+    if (-not $Solution.ContainsKey('codeApps') -or $null -eq $Solution.codeApps) {
         return @()
     }
-    $entries = $Config['classicPowerPagesSites']
-    if ($entries -isnot [array]) {
-        throw 'classicPowerPagesSites must be an array of hashtables.'
+
+    $configuredPaths = $Solution.codeApps
+    if ($configuredPaths -is [string]) {
+        $configuredPaths = @($configuredPaths)
+    }
+    elseif ($configuredPaths -isnot [array]) {
+        throw "Solution '$($Solution.name)' codeApps must be a path or an array of paths."
     }
 
     $basePath = [System.IO.Path]::GetFullPath($BaseDirectory)
-    $basePrefix = $basePath.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar) +
-        [System.IO.Path]::DirectorySeparatorChar
-    $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $paths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $sites = @()
+    $basePrefix = $basePath.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
+    $resolvedPaths = @()
 
-    foreach ($entry in $entries) {
-        if ($entry -isnot [System.Collections.IDictionary]) {
-            throw 'classicPowerPagesSites entries must be hashtables.'
-        }
-        $name = ([string]$entry['name']).Trim()
-        if ([string]::IsNullOrWhiteSpace($name)) {
-            throw 'classicPowerPagesSites entries must define a non-empty name.'
-        }
-        if (-not $names.Add($name)) {
-            throw "classicPowerPagesSites contains duplicate name '$name'."
-        }
-
-        $configuredPath = [string]$entry['path']
-        if ([string]::IsNullOrWhiteSpace($configuredPath)) {
-            throw "classicPowerPagesSites '$name' must define a repository-relative path."
+    foreach ($configuredPath in $configuredPaths) {
+        if ($configuredPath -isnot [string] -or [string]::IsNullOrWhiteSpace($configuredPath)) {
+            throw "Solution '$($Solution.name)' codeApps entries must be non-empty relative paths."
         }
         if ([System.IO.Path]::IsPathRooted($configuredPath) -or $configuredPath -split '[/\\]' -contains '..') {
-            throw "classicPowerPagesSites '$name' path '$configuredPath' must stay within the repository."
+            throw "Solution '$($Solution.name)' codeApps path '$configuredPath' must stay within the repository."
         }
+
         $resolvedPath = [System.IO.Path]::GetFullPath((Join-Path $basePath $configuredPath))
         if (-not $resolvedPath.StartsWith($basePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "classicPowerPagesSites '$name' path '$configuredPath' must stay within the repository."
+            throw "Solution '$($Solution.name)' codeApps path '$configuredPath' must stay within the repository."
         }
-        # Two sites sharing a folder would overwrite each other's downloads.
-        if (-not $paths.Add($resolvedPath.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar))) {
-            throw "classicPowerPagesSites '$name' path '$configuredPath' is already used by another site."
-        }
-        if (-not (Test-Path -LiteralPath $resolvedPath -PathType Container) -and -not $AllowMissingPath) {
-            throw "Power Pages site folder '$configuredPath' for classicPowerPagesSites '$name' does not exist under '$basePath'. Run EXPORT to download it."
-        }
-        $null = Assert-CodeAppPathHasNoReparsePoint -BaseDirectory $basePath -Path $resolvedPath
-
-        $websiteId = [guid]::Empty
-        $websiteIdText = [string]$entry['websiteId']
-        if (-not [guid]::TryParse($websiteIdText, [ref]$websiteId) -or $websiteId -eq [guid]::Empty) {
-            throw "classicPowerPagesSites '$name' websiteId must be the GUID of the site in the development environment."
+        if (-not (Test-Path -LiteralPath $resolvedPath -PathType Container)) {
+            throw "Code app directory '$configuredPath' for solution '$($Solution.name)' does not exist under '$basePath'."
         }
 
-        $modelVersion = 1
-        if ($entry.Contains('modelVersion') -and $null -ne $entry['modelVersion'] -and
-            -not [string]::IsNullOrWhiteSpace([string]$entry['modelVersion'])) {
-            if (-not [int]::TryParse([string]$entry['modelVersion'], [ref]$modelVersion) -or $modelVersion -notin @(1, 2)) {
-                throw "classicPowerPagesSites '$name' modelVersion must be 1 (standard data model) or 2 (enhanced data model)."
-            }
-        }
-
-        $profiles = @{}
-        if ($entry.Contains('deploymentProfiles') -and $null -ne $entry['deploymentProfiles']) {
-            if ($entry['deploymentProfiles'] -isnot [System.Collections.IDictionary]) {
-                throw "classicPowerPagesSites '$name' deploymentProfiles must be a hashtable of environment names to profile names."
-            }
-            foreach ($environmentKey in $entry['deploymentProfiles'].Keys) {
-                $profileName = ([string]$entry['deploymentProfiles'][$environmentKey]).Trim()
-                # The profile name becomes <name>.deployment.yml, so it must be a plain file stem.
-                if ([string]::IsNullOrWhiteSpace([string]$environmentKey) -or $profileName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
-                    throw "classicPowerPagesSites '$name' deploymentProfiles must map an environment name to a profile name made of letters, digits, '.', '_' or '-'."
-                }
-                $profiles[([string]$environmentKey).Trim()] = $profileName
-            }
-        }
-
-        $sites += [pscustomobject]@{
-            Name               = $name
-            RelativePath       = $configuredPath.Replace('\', '/').TrimEnd('/')
-            Path               = $resolvedPath
-            WebsiteId          = $websiteId.ToString()
-            ModelVersion       = $modelVersion
-            DeploymentProfiles = $profiles
-        }
+        $resolvedPaths += Assert-CodeAppPathHasNoReparsePoint -BaseDirectory $basePath -Path $resolvedPath
     }
 
-    return $sites
-}
-
-function Resolve-ClassicPowerPagesDeploymentProfile {
-    <#
-    .SYNOPSIS
-        Chooses the PAC deployment profile for one site and target environment.
-    .DESCRIPTION
-        Precedence: an exact environment key in deploymentProfiles (case-insensitive),
-        the '*' key, then a profile named after the lower-cased environment when
-        deployment-profiles/<name>.deployment.yml exists. A configured profile whose
-        file is missing is an error, so production never silently receives values
-        meant for another environment. Returns $null to use PAC's default profile.
-    .PARAMETER Site
-        Site object from Get-AlmClassicPowerPagesSite.
-    .PARAMETER EnvironmentName
-        Target deployment environment name (ALM_ENVIRONMENT_NAME at deploy time).
-    .PARAMETER SiteRoot
-        Folder holding the site content for the profile file checks.
-    #>
-    [OutputType([string])]
-    param(
-        [Parameter(Mandatory = $true)]
-        [pscustomobject]$Site,
-        [AllowEmptyString()]
-        [string]$EnvironmentName = '',
-        [Parameter(Mandatory = $true)]
-        [string]$SiteRoot
-    )
-
-    $profileName = $null
-    foreach ($key in $Site.DeploymentProfiles.Keys) {
-        if (-not [string]::IsNullOrWhiteSpace($EnvironmentName) -and $key -ieq $EnvironmentName.Trim()) {
-            $profileName = $Site.DeploymentProfiles[$key]
-            break
-        }
-    }
-    if ($null -eq $profileName -and $Site.DeploymentProfiles.ContainsKey('*')) {
-        $profileName = $Site.DeploymentProfiles['*']
-    }
-
-    if ($null -ne $profileName) {
-        $profileFile = Join-Path (Join-Path $SiteRoot 'deployment-profiles') "$profileName.deployment.yml"
-        if (-not (Test-Path -LiteralPath $profileFile -PathType Leaf)) {
-            throw "Power Pages site '$($Site.Name)' maps environment '$EnvironmentName' to deployment profile '$profileName', but deployment-profiles/$profileName.deployment.yml was not found in the site folder."
-        }
-        return $profileName
-    }
-
-    $conventionName = ($EnvironmentName.Trim().ToLowerInvariant() -replace '[^a-z0-9._-]+', '-').Trim('-', '.', '_')
-    if (-not [string]::IsNullOrWhiteSpace($conventionName) -and
-        (Test-Path -LiteralPath (Join-Path (Join-Path $SiteRoot 'deployment-profiles') "$conventionName.deployment.yml") -PathType Leaf)) {
-        return $conventionName
-    }
-    return $null
-}
-
-function Copy-ClassicPowerPagesSiteContent {
-    <#
-    .SYNOPSIS
-        Copies a downloaded Power Pages site into a BUILD artifact.
-    .DESCRIPTION
-        Keeps everything PAC needs to apply the site to any environment, including
-        deployment-profiles and the delete-tracking .portalconfig/manifest.yml. PAC keeps
-        its manifests in the .portalconfig folder of the site root. The per-environment
-        .portalconfig/<org-host>-manifest.yml is not copied: it describes the export
-        environment's state and would make uploads to that environment skip changed
-        content. Files with the same suffix elsewhere in the site are real content and are kept.
-        Linked or reparse paths fail instead of being followed out of the repository.
-    #>
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$SourcePath,
-        [Parameter(Mandatory = $true)]
-        [string]$DestinationPath
-    )
-
-    $sourceRoot = [System.IO.Path]::GetFullPath($SourcePath)
-    if (Test-Path -LiteralPath $DestinationPath) {
-        Remove-Item -LiteralPath $DestinationPath -Recurse -Force
-    }
-    New-Item -ItemType Directory -Path $DestinationPath -Force | Out-Null
-
-    $portalConfigPath = Join-Path $sourceRoot '.portalconfig'
-    foreach ($item in @(Get-ChildItem -LiteralPath $sourceRoot -Recurse -Force)) {
-        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "Power Pages site content contains a linked or reparse path '$($item.FullName)'."
-        }
-        $relativePath = [System.IO.Path]::GetRelativePath($sourceRoot, $item.FullName)
-        if (($relativePath -split '[/\\]') -contains '.git') {
-            continue
-        }
-        if (-not $item.PSIsContainer -and
-            $item.Name -like '*-manifest.yml' -and
-            $item.Name -ne 'manifest.yml' -and
-            $item.DirectoryName -eq $portalConfigPath) {
-            continue
-        }
-        $target = Join-Path $DestinationPath $relativePath
-        if ($item.PSIsContainer) {
-            New-Item -ItemType Directory -Path $target -Force | Out-Null
-            continue
-        }
-        New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
-        Copy-Item -LiteralPath $item.FullName -Destination $target -Force
-    }
-}
-
-function Invoke-PacPagesCommand {
-    <#
-    .SYNOPSIS
-        Runs pac pages with captured output and a descriptive failure.
-    .DESCRIPTION
-        PAC can report success for some failures only in its text, so a nonzero exit
-        code is the failure signal and the output is always included in the error.
-    #>
-    param(
-        [Parameter(Mandatory = $true)]
-        [string[]]$Arguments,
-        [Parameter(Mandatory = $true)]
-        [string]$Description,
-        [string]$WorkingDirectory
-    )
-
-    $pac = Get-Command pac -ErrorAction SilentlyContinue
-    if (-not $pac) {
-        throw 'Power Apps CLI (pac) was not found on PATH.'
-    }
-
-    $previousLocation = $null
-    if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
-        $previousLocation = Get-Location
-        Set-Location -LiteralPath $WorkingDirectory
-    }
-    try {
-        $output = @(Invoke-CheckedNativeCommand -Command $pac.Source -Arguments (@('pages') + $Arguments) -AllowFailure)
-        $exitCode = $LASTEXITCODE
-    }
-    finally {
-        if ($null -ne $previousLocation) {
-            Set-Location -LiteralPath $previousLocation.Path
-        }
-    }
-
-    if ($exitCode -ne 0) {
-        throw "$Description failed with exit code $exitCode.`nPAC output:`n$($output -join "`n")"
-    }
-    foreach ($line in $output) {
-        Write-Host $line
-    }
-}
-
-function Export-ClassicPowerPagesSite {
-    <#
-    .SYNOPSIS
-        Downloads one classic Power Pages site into its repository folder.
-    .DESCRIPTION
-        pac pages download --path always creates a child folder named after the site
-        inside the path it is given, but the repository folder in alm-config.psd1 is
-        the site root itself (the folder that holds deployment-profiles and is passed
-        to pac pages upload). The download therefore runs in a scratch folder and its
-        child folder is copied over the site root.
-
-        PAC owns the delete tracking: .portalconfig/manifest.yml accumulates records
-        removed in the environment since the previous download, which relies on the
-        committed .portalconfig/<org-host>-manifest.yml from that previous download.
-        When the site root already exists, a second download runs over a copy of it so
-        PAC sees that history; the first download only reveals the child folder name.
-        The deployment-profiles folder is not part of the downloaded content, so it is
-        kept if the overwrite removed it.
-    .PARAMETER Site
-        Site object from Get-AlmClassicPowerPagesSite.
-    .PARAMETER EnvironmentUrl
-        Dataverse URL of the export environment.
-    #>
-    param(
-        [Parameter(Mandatory = $true)]
-        [pscustomobject]$Site,
-        [Parameter(Mandatory = $true)]
-        [string]$EnvironmentUrl
-    )
-
-    $environment = $EnvironmentUrl
-    $downloadSite = {
-        param([string]$ParentPath)
-        $arguments = @(
-            'download'
-            '--path', $ParentPath
-            '--webSiteId', $Site.WebsiteId
-            '--modelVersion', [string]$Site.ModelVersion
-            '--environment', $environment
-            '--overwrite'
-        )
-        Invoke-PacPagesCommand -Arguments $arguments -Description "PAC pages download for Power Pages site '$($Site.Name)'"
-        $generated = @(Get-ChildItem -LiteralPath $ParentPath -Directory -Force)
-        if ($generated.Count -ne 1) {
-            throw "PAC pages download for Power Pages site '$($Site.Name)' was expected to create one site folder but created $($generated.Count) in '$ParentPath'."
-        }
-        return $generated[0]
-    }
-
-    $scratchRoot = Join-Path ([System.IO.Path]::GetTempPath()) "alm4dataverse-pages-$([guid]::NewGuid().ToString('N'))"
-    New-Item -ItemType Directory -Path $scratchRoot -Force | Out-Null
-    try {
-        $discoveryParent = Join-Path $scratchRoot 'download'
-        New-Item -ItemType Directory -Path $discoveryParent -Force | Out-Null
-        $downloaded = & $downloadSite $discoveryParent
-
-        $siteHasContent = (Test-Path -LiteralPath $Site.Path -PathType Container) -and
-            @(Get-ChildItem -LiteralPath $Site.Path -Force).Count -gt 0
-        if ($siteHasContent) {
-            $seedParent = Join-Path $scratchRoot 'seeded'
-            $seedSite = Join-Path $seedParent $downloaded.Name
-            New-Item -ItemType Directory -Path $seedSite -Force | Out-Null
-            foreach ($child in @(Get-ChildItem -LiteralPath $Site.Path -Force)) {
-                Copy-Item -LiteralPath $child.FullName -Destination $seedSite -Recurse -Force
-            }
-            $downloaded = & $downloadSite $seedParent
-        }
-
-        New-Item -ItemType Directory -Path $Site.Path -Force | Out-Null
-        foreach ($existing in @(Get-ChildItem -LiteralPath $Site.Path -Force)) {
-            if ($existing.Name -eq 'deployment-profiles') {
-                continue
-            }
-            Remove-Item -LiteralPath $existing.FullName -Recurse -Force
-        }
-        foreach ($child in @(Get-ChildItem -LiteralPath $downloaded.FullName -Force)) {
-            Copy-Item -LiteralPath $child.FullName -Destination $Site.Path -Recurse -Force
-        }
-    }
-    finally {
-        Remove-Item -LiteralPath $scratchRoot -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Publish-ClassicPowerPagesSite {
-    <#
-    .SYNOPSIS
-        Uploads one built classic Power Pages site to the connected environment.
-    .DESCRIPTION
-        Runs pac pages upload with the resolved deployment profile. The artifact has
-        no environment manifest, so PAC performs a full upload and applies the
-        records listed in .portalconfig/manifest.yml as deletions in this environment.
-    .PARAMETER ProfileName
-        Deployment profile from Resolve-ClassicPowerPagesDeploymentProfile, or empty
-        for PAC's default profile.
-    #>
-    param(
-        [Parameter(Mandatory = $true)]
-        [pscustomobject]$Site,
-        [Parameter(Mandatory = $true)]
-        [string]$SiteRoot,
-        [Parameter(Mandatory = $true)]
-        [string]$EnvironmentUrl,
-        [AllowEmptyString()]
-        [string]$ProfileName = ''
-    )
-
-    $arguments = @(
-        'upload'
-        '--path', $SiteRoot
-        '--modelVersion', [string]$Site.ModelVersion
-        '--environment', $EnvironmentUrl
-    )
-    if (-not [string]::IsNullOrWhiteSpace($ProfileName)) {
-        $arguments += @('--deploymentProfile', $ProfileName)
-    }
-    Invoke-PacPagesCommand -Arguments $arguments -Description "PAC pages upload for Power Pages site '$($Site.Name)'"
-}
-
-function Publish-CodeSite {
-    <#
-    .SYNOPSIS
-        Uploads a built Power Pages SPA code site with pac pages upload-code-site.
-    .DESCRIPTION
-        upload-code-site has no --environment parameter and uses the PAC profile that
-        connect.ps1 selected for the target environment.
-    #>
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$CodeSitePath
-    )
-
-    $manifest = Get-CodeSiteRuntimeManifest -CodeSitePath $CodeSitePath
-    $arguments = @(
-        'upload-code-site'
-        '--rootPath', $manifest.ProjectRoot
-        '--compiledPath', $manifest.CompiledRoot
-        '--siteName', $manifest.SiteName
-    )
-    Invoke-PacPagesCommand -Arguments $arguments -Description "PAC pages upload-code-site for '$($manifest.SiteName)'"
+    return $resolvedPaths
 }
 
 function Get-SolutionCodeAppPublishMethod {
