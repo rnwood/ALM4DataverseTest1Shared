@@ -461,20 +461,18 @@ if ($InfrastructureOnly) {
 
 if ($ForBuild) {
     $configuredCodeApps = @()
-    $configuredCodeSites = @()
     foreach ($solution in $config.solutions) {
         $configuredCodeApps += @(Get-SolutionCodeAppPath -Solution $solution -BaseDirectory (Get-Location).Path)
-        $configuredCodeSites += @(Get-SolutionCodeSitePath -Solution $solution -BaseDirectory (Get-Location).Path)
     }
 
-    if (($configuredCodeApps.Count + $configuredCodeSites.Count) -gt 0) {
+    if ($configuredCodeApps.Count -gt 0) {
         if (-not $config.ContainsKey('nodeVersion') -or [string]::IsNullOrWhiteSpace([string]$config.nodeVersion)) {
-            throw "nodeVersion must be configured when BUILD or IMPORT includes Power Apps code apps or Power Pages code sites."
+            throw "nodeVersion must be configured when BUILD or IMPORT includes Power Apps code apps."
         }
         Install-ConfiguredNodeVersion -VersionSpecifier ([string]$config.nodeVersion)
     }
     else {
-        Write-Host 'No Power Apps code apps or Power Pages code sites are configured; skipping Node.js installation.'
+        Write-Host 'No Power Apps code apps are configured; skipping Node.js installation.'
     }
 }
 
@@ -494,12 +492,15 @@ if (Test-Path $lockFile) {
     Write-Host "Using pinned versions from lock file"
 }
 
-# Load Az modules first so Dataverse dependencies cannot pre-load conflicting Azure assemblies.
+# Load PnP.PowerShell first so its authentication dependencies cannot be pre-loaded
+# with incompatible versions by other dependency modules. Keep Az modules ahead of
+# Dataverse dependencies to preserve their existing Azure assembly ordering.
 $dependencyModuleNames = @($config.scriptDependencies.Keys)
 $dependencyModules = @(
+    $dependencyModuleNames | Where-Object { $_ -eq 'PnP.PowerShell' }
     $dependencyModuleNames | Where-Object { $_ -eq 'Az.Accounts' }
-    $dependencyModuleNames | Where-Object { $_ -like 'Az.*' -and $_ -ne 'Az.Accounts' }
-    $dependencyModuleNames | Where-Object { $_ -notlike 'Az.*' }
+    $dependencyModuleNames | Where-Object { $_ -like 'Az.*' -and $_ -ne 'Az.Accounts' -and $_ -ne 'PnP.PowerShell' }
+    $dependencyModuleNames | Where-Object { $_ -notlike 'Az.*' -and $_ -ne 'PnP.PowerShell' }
 )
 
 foreach ($module in $dependencyModules) {
