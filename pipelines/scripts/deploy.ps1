@@ -67,6 +67,7 @@ Write-Host "##[section]Deploying "
 $solutionsConfig = Get-AlmConfig -BaseDirectory $ArtifactsPath
 # Validate declarative data before staging or importing any solution.
 $null = @(Get-AlmDataEntry -Config $solutionsConfig)
+$sharePointPnpSets = @(Get-AlmSharePointPnpConfiguration -Config $solutionsConfig -BaseDirectory $ArtifactsPath -RequireSiteUrls)
 $solutionsConfig['modules'] = @(Get-AlmModuleConfiguration -Config $solutionsConfig)
 Write-Host "##[debug]Loaded configuration"
 
@@ -369,6 +370,10 @@ foreach ($solution in $solutions) {
 Invoke-AlmDataDeploy -Config $solutionsConfig -BaseDirectory $ArtifactsPath -AdditionalContext @{
     ArtifactsPath = $ArtifactsPath
     UseUnmanagedSolutions = $UseUnmanagedSolutions
+}
+
+if ($sharePointPnpSets.Count -gt 0) {
+    Invoke-AlmSharePointPnpDeploy -Sets $sharePointPnpSets -BaseDirectory $ArtifactsPath
 }
 
 Invoke-Hook -HookType "postDeploy" -BaseDirectory $ArtifactsPath -Config $solutionsConfig -AdditionalContext @{
