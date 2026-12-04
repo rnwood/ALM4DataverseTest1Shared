@@ -3,6 +3,7 @@
     . (Join-Path $repoRoot 'pipelines/scripts/common.ps1')
     . (Join-Path $repoRoot 'setup/setup-common.ps1')
     . (Join-Path $repoRoot 'setup/common/configuration-settings.ps1')
+    . (Join-Path $repoRoot 'setup/common/module-configuration.ps1')
     # CI does not install the Dataverse module; provide a fail-closed command
     # so Pester can mock connection creation without a live environment.
     function Get-DataverseConnection {
@@ -51,6 +52,87 @@ public static class Alm4DataverseSetupAccessTokenTestRunner
     }
 }
 '@
+    }
+}
+
+Describe 'Infrastructure module setup configuration' {
+    It 'reads and validates module declarations without resolving environment variables' {
+        $configuration = Get-SetupModuleConfiguration -Config @{
+            modules = @(
+                @{
+                    type = 'terraform'
+                    path = 'infrastructure/main.tf'
+                    scope = @{ type = 'subscription'; subscriptionId = 'sub'; location = 'westeurope' }
+                    parameters = @{ subscription_id = 'AZURE_SUBSCRIPTION_ID' }
+                }
+            )
+        }
+
+        $configuration.Modules.Count | Should -Be 1
+        @(Get-SetupModuleConfigurationIssue -Configuration $configuration) | Should -BeNullOrEmpty
+    }
+
+    It 'writes modules while preserving unrelated configuration' {
+        $configPath = Join-Path $TestDrive 'alm-config.psd1'
+        Set-Content -LiteralPath $configPath -Value "@{`n    modules = @()`n    provider = 'GitHub'`n}"
+        $configuration = [pscustomobject]@{
+            Modules = @([ordered]@{ type = 'bicep'; path = 'infra/main.bicep'; scope = @{ type = 'resourceGroup'; subscriptionId = 'sub'; resourceGroup = 'rg' }; parameters = @{ location = 'AZURE_LOCATION' } })
+            ShapeError = ''
+        }
+
+        Set-AlmConfigModulesInFile -ConfigPath $configPath -Configuration $configuration | Should -BeTrue
+        $written = Import-PowerShellDataFile -LiteralPath $configPath
+        $written.provider | Should -Be 'GitHub'
+        $written.modules[0].parameters.location | Should -Be 'AZURE_LOCATION'
+    }
+
+    It 'summarizes invalid modules as needing review instead of blocking the editor' {
+        $wizardState = [pscustomobject]@{
+            Modules = [pscustomobject]@{
+                Modules = @([ordered]@{ type = 'bicep'; path = '' })
+                ShapeError = ''
+            }
+            ModulesChanged = $false
+        }
+
+        $step = New-SetupModuleWizardStep -WizardState $wizardState
+
+        & $step.Summary | Should -Be '1 module(s) configured; review needed'
+    }
+
+    It 'reports source modules and reserved scope parameters as invalid' {
+        $configuration = Get-SetupModuleConfiguration -Config @{
+            modules = @(
+                @{
+                    type = 'terraform'
+                    source = 'contoso/network'
+                    path = 'infra/main.tf'
+                    scope = @{ type = 'subscription'; subscriptionId = 'sub'; location = 'westeurope' }
+                    parameters = @{ alm_scope_type = 'ALM_SCOPE_TYPE' }
+                }
+            )
+        }
+
+        $messages = @(Get-SetupModuleConfigurationIssue -Configuration $configuration).Message
+        $messages | Should -Contain 'Module 1 must use a repository path for built-in deployment; source modules are not supported.'
+        $messages | Should -Contain 'Module 1 must define only one of source or path.'
+        $messages | Should -Contain "Module 1 parameter 'alm_scope_type' is reserved for the deployment scope."
+    }
+
+    It 'formats source and path modules for the structured editor list' {
+        Get-SetupModuleLabel -Module @{ type = 'terraform'; source = 'contoso/network' } |
+            Should -Be 'terraform: contoso/network'
+        Get-SetupModuleLabel -Module @{ type = 'bicep'; path = 'infra/main.bicep' } |
+            Should -Be 'bicep: infra/main.bicep'
+    }
+
+    It 'lists modules and the add action without exposing removal at the top level' {
+        $items = @(Get-SetupModuleMenuItem -Modules @(
+                @{ type = 'bicep'; path = 'infra/main.bicep' }
+            ))
+
+        $items.Label | Should -Be @('bicep: infra/main.bicep', 'Add a module')
+        $items.Target.Kind | Should -Be @('ModuleEntry', 'AddModule')
     }
 }
 
@@ -406,6 +488,71 @@ Describe 'Common module version management' {
             $Name -eq 'SetupTestModule' -and $RequiredVersion -eq '1.2.3'
         }
     }
+
+    It 'loads PackageManagement and PowerShellGet when their commands are not available' {
+        Mock Get-Command {
+            if ($Name -in @('Get-PackageProvider', 'Save-Module')) {
+                return $null
+            }
+
+            Microsoft.PowerShell.Management\Get-Command @PSBoundParameters
+        } -ParameterFilter {
+            $Name -in @('Get-PackageProvider', 'Save-Module')
+        }
+        Mock Import-Module {}
+        Mock Install-SetupGalleryModule {}
+        Mock Get-PackageProvider { [pscustomobject]@{ Name = 'NuGet' } }
+        Mock Save-Module {}
+
+        Save-ModuleExact -Name 'SetupTestModule' -RequiredVersion '1.2.3' -Destination $TestDrive
+
+        Should -Invoke Import-Module -Times 1 -Exactly -ParameterFilter {
+            $Name -eq 'PackageManagement' -and $ErrorAction -eq 'Stop'
+        }
+        Should -Invoke Import-Module -Times 1 -Exactly -ParameterFilter {
+            $Name -eq 'PowerShellGet' -and $ErrorAction -eq 'Stop'
+        }
+    }
+
+    It 'bootstraps missing PowerShell 5 package modules from the Gallery' {
+        Mock Get-Command {
+            if ($Name -in @('Get-PackageProvider', 'Save-Module')) {
+                return $null
+            }
+
+            Microsoft.PowerShell.Management\Get-Command @PSBoundParameters
+        } -ParameterFilter {
+            $Name -in @('Get-PackageProvider', 'Save-Module')
+        }
+        Mock Get-Module { $null } -ParameterFilter {
+            $Name -in @('PackageManagement', 'PowerShellGet')
+        }
+        $script:packageModuleImportAttempts = @{}
+        Mock Import-Module {
+            $attempts = if ($script:packageModuleImportAttempts.ContainsKey($Name)) {
+                $script:packageModuleImportAttempts[$Name] + 1
+            }
+            else {
+                1
+            }
+            $script:packageModuleImportAttempts[$Name] = $attempts
+            if ($script:packageModuleImportAttempts[$Name] -eq 1) {
+                throw [System.Management.Automation.CommandNotFoundException]::new('Package module missing.')
+            }
+        }
+        Mock Install-SetupGalleryModule {}
+        Mock Get-PackageProvider { [pscustomobject]@{ Name = 'NuGet' } }
+        Mock Save-Module {}
+
+        Save-ModuleExact -Name 'SetupTestModule' -RequiredVersion '1.2.3' -Destination $TestDrive
+
+        Should -Invoke Install-SetupGalleryModule -Times 1 -Exactly -ParameterFilter {
+            $Name -eq 'PackageManagement' -and $Version -eq '1.4.8.1'
+        }
+        Should -Invoke Install-SetupGalleryModule -Times 1 -Exactly -ParameterFilter {
+            $Name -eq 'PowerShellGet' -and $Version -eq '2.2.5'
+        }
+    }
 }
 
 Describe 'Setup authentication helpers' {
@@ -631,11 +778,25 @@ Describe 'Setup sign-in mode selection' {
     BeforeEach {
         $env:DISPLAY = $null
         $env:WAYLAND_DISPLAY = $null
+        $script:SetupUseDeviceAuthentication = $false
     }
 
     It 'uses browser sign-in on Windows' {
         Mock Get-SetupHostPlatform { 'Windows' }
         Get-SetupAuthenticationMode | Should -Be 'Interactive'
+    }
+
+    It 'uses browser sign-in in web setup on Windows by default' {
+        Mock Get-SetupHostPlatform { 'Windows' }
+        Mock Get-SetupWebHost { [pscustomobject]@{} }
+        Get-SetupAuthenticationMode | Should -Be 'Interactive'
+    }
+
+    It 'uses device code when explicitly requested in web setup' {
+        Mock Get-SetupHostPlatform { 'Windows' }
+        Mock Get-SetupWebHost { [pscustomobject]@{} }
+        $script:SetupUseDeviceAuthentication = $true
+        Get-SetupAuthenticationMode | Should -Be 'DeviceCode'
     }
 
     It 'uses browser sign-in on macOS' {
@@ -1865,6 +2026,80 @@ Describe 'Setup wizard navigation menu' {
         $script:wizardSelections.Count | Should -Be 0
     }
 
+    It 'warns when a selected identity is shared with another environment and lets the user keep or replace it' {
+        $peer = [pscustomobject]@{ ShortName = 'PROD'; Url = 'https://prod.example.com'; Credentials = [pscustomobject]@{ ApplicationId = 'shared-app'; TenantId = 't' }; ServiceAccountUPN = 'shared@example.com' }
+        Set-SetupEnvironmentPeerProvider -Provider { @($peer) }.GetNewClosure()
+        $script:identityAttempts = @(
+            [pscustomobject]@{ ApplicationId = 'shared-app'; TenantId = 't'; AuthType = 'WIF' },
+            [pscustomobject]@{ ApplicationId = 'own-app'; TenantId = 't'; AuthType = 'WIF' }
+        )
+        $script:identityAttemptIndex = 0
+        try {
+            # Steps 0-2, "Choose a different one" at the credential warning, step 3, "Keep it anyway" at the account warning, then Done.
+            foreach ($selection in @(0, 1, 2, 0, 3, 1, 0)) {
+                $script:wizardSelections.Enqueue($selection)
+            }
+
+            $result = Invoke-SetupEnvironmentConfigurationWizard `
+                -Title 'Configure deployment environment' `
+                -SelectDataverseEnvironmentAction { [pscustomobject]@{ FriendlyName = 'Test'; Url = 'https://test.example.com/' } } `
+                -SelectTargetNameAction { 'TEST' } `
+                -SelectCredentialsAction { $script:identityAttempts[$script:identityAttemptIndex++] } `
+                -SelectServiceAccountAction { 'Shared@example.com' }
+
+            $result.Credentials.ApplicationId | Should -Be 'own-app'
+            $result.ServiceAccountUPN | Should -Be 'Shared@example.com'
+            $script:identityAttemptIndex | Should -Be 2
+            $script:wizardSelections.Count | Should -Be 0
+        }
+        finally {
+            Set-SetupEnvironmentPeerProvider -Provider $null
+        }
+    }
+
+    It 'shows the help of the next incomplete step in the console guidance' {
+        $script:wizardSelections.Enqueue(0)
+        $script:wizardSelections.Enqueue(0)
+        $steps = @([pscustomobject]@{ Name = 'Configure'; Help = 'Explains the step.'; Action = {} })
+
+        Invoke-SetupWizard -Title 'Setup' -Steps $steps -ApplyAction {} | Out-Null
+
+        $script:wizardPromptGuidanceLines[0] | Should -Contain 'Next - Configure: Explains the step.'
+    }
+
+    It 'never marks an optional step as complete in the console menu' {
+        $script:wizardSelections.Enqueue(0)
+        $script:wizardSelections.Enqueue(0)
+        $steps = @(
+            [pscustomobject]@{ Name = 'Required'; Action = {}; IsComplete = $true }
+            [pscustomobject]@{ Name = 'Extras'; Action = {}; IsComplete = $true; IsOptional = $true }
+        )
+
+        Invoke-SetupWizard -Title 'Setup' -Steps $steps -ApplyAction {} | Out-Null
+
+        $script:wizardMenuItems[0] | Should -Contain 'Extras - Configured'
+        $script:wizardMenuItems[0] | Should -Not -Contain '✓ Extras - Configured'
+    }
+
+    It 'asks before applying when steps have warnings and returns to the menu when the user goes back' {
+        $script:applied = 0
+        $steps = @([pscustomobject]@{ Name = 'Configure'; Action = {}; Warning = { 'Something is not ideal.' } })
+        # Step, then Apply twice (the apply entry is first once every step is complete).
+        foreach ($selection in @(0, 0, 0)) { $script:wizardSelections.Enqueue($selection) }
+        Mock Select-FromMenu -ParameterFilter { $Title -eq 'Warnings to review before applying' } {
+            $script:applyWarningGuidance = $PromptGuidanceLines
+            if ($script:applyWarningCalls++ -eq 0) { 0 } else { 1 }
+        }
+        $script:applyWarningCalls = 0
+
+        $result = Invoke-SetupWizard -Title 'Setup' -Steps $steps -ApplyAction { $script:applied++; 'done' }
+
+        $result | Should -Be 'done'
+        $script:applied | Should -Be 1
+        $script:applyWarningCalls | Should -Be 2
+        $script:applyWarningGuidance | Should -Contain 'Warning: Something is not ideal.'
+    }
+
     It 'keeps optional environment steps unavailable until the enable step is completed' {
         foreach ($selection in @(0, 0, 1, 2, 3, 4, 0)) {
             $script:wizardSelections.Enqueue($selection)
@@ -2850,6 +3085,15 @@ Describe 'Shared setup prompt and rendering contracts' {
         $script:setupDashboardMessages | Should -Be @("BUILD validation for branch 'main'")
     }
 
+    It 'starts a setup section when the console is redirected' {
+        Mock Initialize-SpectreConsole {}
+        Mock Write-SetupDashboard {}
+
+        { Write-Section -Message 'Headless setup' } | Should -Not -Throw
+
+        Should -Invoke Write-SetupDashboard -Times 1 -Exactly
+    }
+
     It 'keeps one existing guidance panel when a nested menu preserves content' {
         $script:guidancePanelCalls = @()
         Mock Write-SetupGuidance {
@@ -3331,7 +3575,7 @@ Describe 'Shared setup prompt and rendering contracts' {
         Mock Select-FromMenu { 1 }
         Select-BuildValidationBaselineEnvironment -DeploymentEnvironments @($build, $target, $target) -ExcludedEnvironmentName Build -ExcludedEnvironmentUrl $build.Url | Should -Be '@TEST'
         Select-BuildValidationBaselineEnvironment -DeploymentEnvironments @() | Should -Be ''
-        Should -Invoke Select-FromMenu -Times 1 -Exactly -ParameterFilter { $Items.Count -eq 2 }
+        Should -Invoke Select-FromMenu -Times 1 -Exactly -ParameterFilter { $Items.Count -eq 3 }
     }
 }
 
@@ -3524,6 +3768,59 @@ Describe 'Side-by-side diff blank lines' {
     }
 }
 
+Describe 'Azure DevOps branch-aware apply' {
+    BeforeAll {
+        . (Join-Path $repoRoot 'setup/azdo/branch-setup-preview-and-apply.ps1')
+    }
+
+    It 'reads existing config from the main repository working root before applying' {
+        $script:branchApplyConfigPath = $null
+        Mock Get-OptionalAlmConfigForSetup {
+            $script:branchApplyConfigPath = $ConfigPath
+            return [ordered]@{}
+        }
+        Mock Get-AlmSetupConfiguration { return [ordered]@{} }
+        $wizardState = [pscustomobject]@{
+            BranchStates = @(
+                [pscustomobject]@{
+                    BranchName = 'main'
+                    BuildValidationEnabled = $false
+                    BuildValidationEnvironmentConfiguration = $null
+                    DevEnvironmentConfiguration = $null
+                    DeploymentEnvironments = @()
+                }
+            )
+            SolutionData = $null
+            DataEntriesChanged = $false
+            DataEntries = @()
+            DataJobSettingsChanged = $false
+            SolutionCheckerSettingsConfigured = $false
+            AssetsAndHooksChanged = $false
+            RuntimeDependenciesChanged = $false
+            RuntimeDependencyDefaults = $null
+            RuntimeDependencies = $null
+            BuildExportTuningChanged = $false
+            BuildExportTuning = $null
+            PublishPlan = $null
+        }
+
+        {
+            Invoke-AzDoBranchAwareSetupApply `
+                -MainRepoWorkingRoot $TestDrive `
+                -MainRepo ([pscustomobject]@{ Name = 'main' }) `
+                -DefaultBranch 'main' `
+                -AccessToken 'unused' `
+                -CopyRoot $TestDrive `
+                -SharedRepositoryName 'shared' `
+                -SharedRepositoryRef 'main' `
+                -UseAlm4DataverseExtension $false `
+                -WizardState $wizardState
+        } | Should -Throw '*No repository publication plan was recorded*'
+
+        $script:branchApplyConfigPath | Should -Be (Join-Path $TestDrive 'alm-config.psd1')
+    }
+}
+
 Describe 'Setup configuration and validation helpers' {
     It 'imports committed config text and resolves branch settings case-insensitively' {
         $configContent = "@{ branches = @{ main = @{ developmentEnvironment = 'Dev-main' } } }"
@@ -3681,6 +3978,13 @@ Describe 'Setup configuration and validation helpers' {
         Set-Content -LiteralPath $configPath -Value "@{ provider = 'GitHub' }"
         { Set-AlmConfigSetupSettingsInFile -ConfigPath $configPath -Settings @{ provider = [datetime]'2020-01-01' } } |
             Should -Throw '*Unsupported ALM configuration data value type*'
+    }
+
+    It 'treats an unreadable configuration as empty during artifact generation' {
+        $configPath = Join-Path $TestDrive 'unreadable-output-config.psd1'
+        Set-Content -LiteralPath $configPath -Value 'old config'
+        (Get-OptionalAlmConfigForSetup -ConfigPath $configPath).Count | Should -Be 0
+        (Get-OptionalAlmConfigForSetup -ConfigPath (Join-Path $TestDrive 'missing-output-config.psd1')).Count | Should -Be 0
     }
 
     It 'declares the emitted branch-mapping element type for both strategies' -ForEach @(
@@ -5232,8 +5536,8 @@ Describe 'Setup data configuration' {
         $script:dataMenuSelections.Enqueue(5) # Natural key
         $script:dataMenuSelections.Enqueue(6) # Removed records
         $script:dataMenuSelections.Enqueue(0) # Delete removed records
-        $script:dataMenuSelections.Enqueue(9) # Done in the entry submenu
-        $script:dataMenuSelections.Enqueue(6) # Done in the data menu
+        $script:dataMenuSelections.Enqueue(10) # Done in the entry submenu
+        $script:dataMenuSelections.Enqueue(7) # Done in the data menu
 
         $result = Invoke-SetupDataConfigurationEditor -Entries @() -HelpDocRelativePath 'docs/usage/versioning-configuration-data.md' -HelpRef 'stable'
 
@@ -5252,7 +5556,7 @@ Describe 'Setup data configuration' {
         $script:dataMenuSelections.Enqueue(5) # Natural key
         $script:dataMenuSelections.Enqueue(6) # Removed records
         $script:dataMenuSelections.Enqueue(0) # Delete removed records
-        $script:dataMenuSelections.Enqueue(9) # Done in the entry submenu
+        $script:dataMenuSelections.Enqueue(10) # Done in the entry submenu
 
         $result = Invoke-SetupDataConfigurationEditor `
             -Entries @() `
@@ -5293,8 +5597,8 @@ Describe 'Setup data configuration' {
         $script:dataMenuSelections.Enqueue(6) # Removed records
         $script:dataMenuSelections.Enqueue(1) # Deactivate
         $script:dataMenuSelections.Enqueue(7) # Dependencies
-        $script:dataMenuSelections.Enqueue(8) # Advanced editing
-        $script:dataMenuSelections.Enqueue(9) # Done
+        $script:dataMenuSelections.Enqueue(9) # Advanced editing
+        $script:dataMenuSelections.Enqueue(10) # Done
 
         $result = Read-SetupDataEntry `
             -ExistingEntry @{ tableName = 'contact' } `
@@ -5319,7 +5623,7 @@ Describe 'Setup data configuration' {
         $script:dataMenuSelections.Enqueue(3) # Move a data entry
         $script:dataMenuSelections.Enqueue(0) # Select the first entry (now queue)
         $script:dataMenuSelections.Enqueue(3) # To the bottom
-        $script:dataMenuSelections.Enqueue(6) # Done
+        $script:dataMenuSelections.Enqueue(7) # Done
 
         $result = Invoke-SetupDataConfigurationEditor `
             -Entries @(@{ tableName = 'contact' }, @{ tableName = 'account' }, @{ tableName = 'queue' }) `
@@ -5334,7 +5638,7 @@ Describe 'Setup data configuration' {
         $script:dataMenuSelections.Enqueue(2) # Select the third entry
         $script:dataMenuSelections.Enqueue(0) # Above another entry
         $script:dataMenuSelections.Enqueue(0) # Above the first entry
-        $script:dataMenuSelections.Enqueue(6) # Done
+        $script:dataMenuSelections.Enqueue(7) # Done
 
         $result = Invoke-SetupDataConfigurationEditor `
             -Entries @(@{ tableName = 'contact' }, @{ tableName = 'account' }, @{ tableName = 'queue' }) `
@@ -5350,7 +5654,7 @@ Describe 'Setup data configuration' {
         $script:dataMenuSelections.Enqueue(0) # Select the first entry
         $script:dataMenuSelections.Enqueue(1) # Below another entry
         $script:dataMenuSelections.Enqueue(0) # Below the first remaining entry
-        $script:dataMenuSelections.Enqueue(6) # Done
+        $script:dataMenuSelections.Enqueue(7) # Done
 
         $result = Invoke-SetupDataConfigurationEditor `
             -Entries @(@{ tableName = 'contact' }, @{ tableName = 'account' }, @{ tableName = 'queue' }) `
@@ -5364,7 +5668,7 @@ Describe 'Setup data configuration' {
     It 'edits FetchXML through the per-entry submenu' {
         $script:dataMenuSelections.Enqueue(1) # Query or FetchXML
         $script:dataMenuSelections.Enqueue(1) # Use a FetchXML query
-        $script:dataMenuSelections.Enqueue(8) # Done in the entry submenu
+        $script:dataMenuSelections.Enqueue(9) # Done in the entry submenu
         Mock Read-MultilineText { '<fetch><entity name="contact" /></fetch>' }
 
         $result = Read-SetupDataEntry `
@@ -5382,7 +5686,7 @@ Describe 'Setup data configuration' {
         Mock Show-SetupFilePreview { $script:showPreviewPath = $Path }
         $script:dataMenuSelections.Enqueue(4) # Show the data entry as text
         $script:dataMenuSelections.Enqueue(0) # select the first entry
-        $script:dataMenuSelections.Enqueue(6) # Done
+        $script:dataMenuSelections.Enqueue(7) # Done
 
         $result = Invoke-SetupDataConfigurationEditor -Entries @(@{ tableName = 'contact' }) -HelpDocRelativePath 'docs/usage/versioning-configuration-data.md' -HelpRef 'stable'
 
@@ -5400,7 +5704,7 @@ Describe 'Setup data configuration' {
         }
         $script:dataMenuSelections.Enqueue(5) # Advanced editing
         $script:dataMenuSelections.Enqueue(0) # select the first entry
-        $script:dataMenuSelections.Enqueue(6) # Done
+        $script:dataMenuSelections.Enqueue(7) # Done
 
         $result = Invoke-SetupDataConfigurationEditor -Entries @(@{ tableName = 'contact' }) -HelpDocRelativePath 'docs/usage/versioning-configuration-data.md' -HelpRef 'stable'
 
@@ -5411,7 +5715,7 @@ Describe 'Setup data configuration' {
     }
 
     It 'returns an unchanged result for Done and null for Cancel' {
-        $script:dataMenuSelections.Enqueue(1) # Done with no entries
+        $script:dataMenuSelections.Enqueue(2) # Done with no entries
         $done = Invoke-SetupDataConfigurationEditor -Entries @() -HelpDocRelativePath 'docs/usage/versioning-configuration-data.md' -HelpRef 'stable'
         $done.Changed | Should -BeFalse
         $done.Entries.Count | Should -Be 0
@@ -5428,8 +5732,8 @@ Describe 'Setup data configuration' {
         )
         $script:dataMenuSelections.Enqueue(0) # Add a data entry
         $script:dataMenuSelections.Enqueue(1) # Select Contact
-        $script:dataMenuSelections.Enqueue(9) # Done in the entry submenu
-        $script:dataMenuSelections.Enqueue(6) # Done in the data menu
+        $script:dataMenuSelections.Enqueue(10) # Done in the entry submenu
+        $script:dataMenuSelections.Enqueue(7) # Done in the data menu
 
         $result = Invoke-SetupDataConfigurationEditor `
             -Entries @() `
@@ -5584,7 +5888,7 @@ public class AlmSetupDataTestConnection : System.IDisposable
         $entry = @{ path = 'data/queues'; fetchXml = $fetchXml; idProperties = @('name') }
         $script:dataMenuSelections.Enqueue(5) # Removed records
         $script:dataMenuSelections.Enqueue(0) # Keep the default delete mode
-        $script:dataMenuSelections.Enqueue(8) # Done in the entry submenu
+        $script:dataMenuSelections.Enqueue(9) # Done in the entry submenu
 
         $edited = Read-SetupDataEntry -ExistingEntry $entry -OtherEntries @() -HelpDocRelativePath 'docs/usage/versioning-configuration-data.md' -HelpRef 'stable'
 
@@ -5603,24 +5907,1932 @@ public class AlmSetupDataTestConnection : System.IDisposable
             ) } | Should -Not -Throw
     }
 
-    It 'summarizes the configured entries' {
-        Get-SetupDataConfigSummary -Entries @() | Should -Be 'Not configured'
-        Get-SetupDataConfigSummary -Entries @(@{ tableName = 'contact' }) | Should -Be '1 entry: contact -> data/contact'
+    It 'summarizes the configured entries and scheduler limit' {
+        Get-SetupDataConfigSummary -Entries @() | Should -Be 'Not configured; max parallel data jobs: 2 (default)'
+        Get-SetupDataConfigSummary -Entries @(@{ tableName = 'contact' }) |
+            Should -Be '1 entry: contact -> data/contact; max parallel data jobs: 2 (default)'
         Get-SetupDataConfigSummary -Entries @(@{ tableName = 'contact'; name = 'people'; path = 'data/people' }, @{ tableName = 'account' }, @{ tableName = 'queue' }) |
-            Should -Be '3 entries: people, account'
+            Should -Be '3 entries: people, account; max parallel data jobs: 2 (default)'
+        Get-SetupDataConfigSummary `
+            -Entries @(@{ tableName = 'contact' }) `
+            -JobSettings (Get-SetupDataJobSettings -Config @{ dataJobs = @{ maxParallel = 4 } }) |
+            Should -Be '1 entry: contact -> data/contact; max parallel data jobs: 4'
+        Get-SetupDataConfigSummary `
+            -Entries @(@{ tableName = 'contact' }) `
+            -JobSettings (Get-SetupDataJobSettings -Config @{ dataJobs = @{ maxParallel = 1 } }) |
+            Should -Be '1 entry: contact -> data/contact; max parallel data jobs: 1 (sequential)'
     }
 
-    It 'creates data subitems with typed icons and a direct add action' {
+    It 'creates data subitems with typed icons, scheduling and a direct add action' {
         $items = @(Get-SetupDataMenuItems -Entries @(
                 @{ tableName = 'contact' }
                 @{ tableName = 'account' }
             ))
 
-        $items.Count | Should -Be 3
-        $items.Icon | Should -Be @('data', 'data', 'plus')
+        $items.Count | Should -Be 4
+        $items.Icon | Should -Be @('data', 'data', 'settings', 'plus')
         $items[0].Target.Kind | Should -Be 'DataEntry'
         $items[0].Target.Label | Should -Be $items[0].Label
-        $items[2].Label | Should -Be 'Add a data entry'
-        $items[2].Target.Kind | Should -Be 'AddDataEntry'
+        $items[2].Label | Should -Be 'Advanced settings - max parallel data jobs: 2 (default)'
+        $items[2].Target.Kind | Should -Be 'DataAdvancedSettings'
+        $items[3].Label | Should -Be 'Add a data entry'
+        $items[3].Target.Kind | Should -Be 'AddDataEntry'
+    }
+
+    It 'reads default, explicit and invalid dataJobs.maxParallel values' {
+        $defaults = Get-SetupDataJobSettings -Config @{}
+        $defaults.MaxParallel | Should -BeNullOrEmpty
+        $defaults.MaxParallelError | Should -BeNullOrEmpty
+        Get-SetupDataJobEffectiveMaxParallel -Settings $defaults | Should -Be 2
+        Get-SetupDataJobSettingsSummary -Settings $defaults | Should -Be 'max parallel data jobs: 2 (default)'
+
+        $blank = Get-SetupDataJobSettings -Config @{ dataJobs = @{ maxParallel = '' } }
+        $blank.MaxParallel | Should -BeNullOrEmpty
+        $blank.MaxParallelError | Should -BeNullOrEmpty
+
+        $explicit = Get-SetupDataJobSettings -Config @{ dataJobs = @{ maxParallel = 6 } }
+        $explicit.MaxParallel | Should -Be 6
+        $explicit.MaxParallelError | Should -BeNullOrEmpty
+        Get-SetupDataJobSettingsSummary -Settings $explicit | Should -Be 'max parallel data jobs: 6'
+        Get-SetupDataJobSettingsSummary -Settings (Get-SetupDataJobSettings -Config @{ dataJobs = @{ maxParallel = 1 } }) |
+            Should -Be 'max parallel data jobs: 1 (sequential)'
+
+        $invalid = Get-SetupDataJobSettings -Config @{ dataJobs = @{ maxParallel = 9 } }
+        $invalid.MaxParallel | Should -BeNullOrEmpty
+        $invalid.MaxParallelError | Should -Match 'between 1 and 8'
+        Get-SetupDataJobSettingError -Settings $invalid | Should -Match 'between 1 and 8'
+        Get-SetupDataJobSettingsSummary -Settings $invalid | Should -Be 'max parallel data jobs: invalid (expected 1 through 8)'
+
+        $wrongShape = Get-SetupDataJobSettings -Config @{ dataJobs = 'parallel' }
+        $wrongShape.MaxParallelError | Should -Match 'hashtable'
+
+        $path = Join-Path $TestDrive 'scheduler-invalid.psd1'
+        Set-Content -LiteralPath $path -Value "@{`n    dataJobs = @{ maxParallel = 12 }`n}"
+        Get-SetupDataJobSettingsFromConfig -ConfigPath $path |
+            Select-Object -ExpandProperty MaxParallelError | Should -Match 'between 1 and 8'
+    }
+
+    It 'writes, replaces, inserts and resets dataJobs.maxParallel without rewriting other settings' {
+        $path = Join-Path $TestDrive 'scheduler.psd1'
+        Set-Content -LiteralPath $path -Value @'
+@{
+    # provider comment
+    provider = 'GitHub'
+    dataJobs = @{
+        # keeps the scheduler history
+        maxParallel = 3
+        auditTrail = 'keep'
+    }
+    branches = @{ main = @{} }
+}
+'@
+
+        $explicit = Get-SetupDataJobSettings -Config @{ dataJobs = @{ maxParallel = 5 } }
+        Set-AlmConfigDataJobSettingsInFile -ConfigPath $path -Settings $explicit | Should -BeTrue
+        $content = Get-Content -LiteralPath $path -Raw
+        $content | Should -Match '# provider comment'
+        $content | Should -Match '# keeps the scheduler history'
+        $configuration = Import-PowerShellDataFile -LiteralPath $path
+        $configuration.provider | Should -Be 'GitHub'
+        $configuration.dataJobs.maxParallel | Should -Be 5
+        $configuration.dataJobs.auditTrail | Should -Be 'keep'
+        $configuration.branches.ContainsKey('main') | Should -BeTrue
+
+        Set-AlmConfigDataJobSettingsInFile -ConfigPath $path -Settings $explicit | Should -BeFalse
+
+        $reset = Copy-SetupDataJobSettings -Settings $explicit
+        $reset.MaxParallel = $null
+        Set-AlmConfigDataJobSettingsInFile -ConfigPath $path -Settings $reset | Should -BeTrue
+        $configuration = Import-PowerShellDataFile -LiteralPath $path
+        $configuration.dataJobs.ContainsKey('maxParallel') | Should -BeFalse
+        $configuration.dataJobs.auditTrail | Should -Be 'keep'
+
+        Set-Content -LiteralPath $path -Value "@{`n    dataJobs = @{`n        auditTrail = 'keep'`n    }`n}"
+        Set-AlmConfigDataJobSettingsInFile -ConfigPath $path -Settings $explicit | Should -BeTrue
+        $configuration = Import-PowerShellDataFile -LiteralPath $path
+        $configuration.dataJobs.maxParallel | Should -Be 5
+        $configuration.dataJobs.auditTrail | Should -Be 'keep'
+
+        Set-Content -LiteralPath $path -Value "@{`n    provider = 'azDO'`n}"
+        Set-AlmConfigDataJobSettingsInFile -ConfigPath $path -Settings $explicit | Should -BeTrue
+        $configuration = Import-PowerShellDataFile -LiteralPath $path
+        $configuration.provider | Should -Be 'azDO'
+        $configuration.dataJobs.maxParallel | Should -Be 5
+
+        Set-Content -LiteralPath $path -Value "@{`n    dataJobs = 'parallel'`n}"
+        Set-AlmConfigDataJobSettingsInFile -ConfigPath $path -Settings $explicit | Should -BeTrue
+        (Import-PowerShellDataFile -LiteralPath $path).dataJobs.maxParallel | Should -Be 5
+
+        $invalid = Get-SetupDataJobSettings -Config @{ dataJobs = @{ maxParallel = 0 } }
+        { Set-AlmConfigDataJobSettingsInFile -ConfigPath $path -Settings $invalid } |
+            Should -Throw '*between 1 and 8*'
+        Set-AlmConfigDataJobSettingsInFile -ConfigPath $path -Settings $explicit -WhatIf | Should -BeFalse
+        { Set-AlmConfigDataJobSettingsInFile -ConfigPath (Join-Path $TestDrive 'missing-scheduler.psd1') -Settings $explicit } |
+            Should -Throw '*not found*'
+    }
+
+    It 'edits the scheduler limit through the advanced settings editor' {
+        Mock Read-TextWithDefault { '5' }
+        $script:dataMenuSelections.Enqueue(0) # Max parallel data jobs
+        $script:dataMenuSelections.Enqueue(2) # Done, now that a reset action is offered
+
+        $result = Invoke-SetupDataAdvancedSettingsEditor `
+            -Settings (Get-SetupDataJobSettings -Config @{}) `
+            -HelpDocRelativePath 'docs/usage/versioning-configuration-data.md' `
+            -HelpRef 'stable'
+
+        $result.Changed | Should -BeTrue
+        $result.Settings.MaxParallel | Should -Be 5
+        Get-SetupDataJobSettingError -Settings $result.Settings | Should -BeNullOrEmpty
+    }
+
+    It 'rejects an invalid scheduler value and keeps prompting' {
+        $script:schedulerValues = [System.Collections.Generic.Queue[string]]::new()
+        $script:schedulerValues.Enqueue('9')
+        $script:schedulerValues.Enqueue('3')
+        Mock Read-TextWithDefault { $script:schedulerValues.Dequeue() }
+        $script:dataMenuSelections.Enqueue(0) # Max parallel data jobs
+        $script:dataMenuSelections.Enqueue(2) # Done, now that a reset action is offered
+
+        $result = Invoke-SetupDataAdvancedSettingsEditor `
+            -Settings (Get-SetupDataJobSettings -Config @{}) `
+            -HelpDocRelativePath 'docs/usage/versioning-configuration-data.md' `
+            -HelpRef 'stable'
+
+        $result.Settings.MaxParallel | Should -Be 3
+        $result.Changed | Should -BeTrue
+    }
+
+    It 'resets an explicit scheduler limit to the shared default' {
+        $settings = Get-SetupDataJobSettings -Config @{ dataJobs = @{ maxParallel = 4 } }
+        Mock Read-YesNo { $true }
+        $script:dataMenuSelections.Enqueue(1) # Use the shared default
+        $script:dataMenuSelections.Enqueue(1) # Done, now that the reset action is gone
+
+        $result = Invoke-SetupDataAdvancedSettingsEditor `
+            -Settings $settings `
+            -HelpDocRelativePath 'docs/usage/versioning-configuration-data.md' `
+            -HelpRef 'stable'
+
+        $result.Changed | Should -BeTrue
+        $result.Settings.MaxParallel | Should -BeNullOrEmpty
+        Get-SetupDataJobSettingsSummary -Settings $result.Settings | Should -Be 'max parallel data jobs: 2 (default)'
+    }
+
+    It 'returns null when the advanced settings editor is cancelled' {
+        Mock Select-FromMenu { $null }
+        Invoke-SetupDataAdvancedSettingsEditor `
+            -Settings (Get-SetupDataJobSettings -Config @{}) `
+            -HelpDocRelativePath 'docs/usage/versioning-configuration-data.md' `
+            -HelpRef 'stable' | Should -BeNullOrEmpty
+    }
+
+    It 'opens the scheduler editor from a data advanced subitem' {
+        Mock Read-TextWithDefault { '6' }
+        $script:dataMenuSelections.Enqueue(0) # Max parallel data jobs
+        $script:dataMenuSelections.Enqueue(2) # Done, now that a reset action is offered
+
+        $result = Invoke-SetupDataConfigurationEditor `
+            -Entries @(@{ tableName = 'contact' }) `
+            -JobSettings (Get-SetupDataJobSettings -Config @{}) `
+            -HelpDocRelativePath 'docs/usage/versioning-configuration-data.md' `
+            -HelpRef 'stable' `
+            -InitialEditTarget ([pscustomobject]@{ Kind = 'DataAdvancedSettings' })
+
+        $result.JobSettingsChanged | Should -BeTrue
+        $result.EntriesChanged | Should -BeFalse
+        $result.Changed | Should -BeTrue
+        $result.JobSettings.MaxParallel | Should -Be 6
+        $result.Entries[0].tableName | Should -Be 'contact'
+    }
+}
+
+Describe 'Setup deployment assets and hooks' {
+    BeforeAll {
+        $script:assetRepoRoot = Join-Path $TestDrive 'app'
+        New-Item -ItemType Directory -Path (Join-Path $script:assetRepoRoot 'scripts') -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $script:assetRepoRoot 'custom') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $script:assetRepoRoot 'scripts/post.ps1') -Value 'param($Context)'
+        Set-Content -LiteralPath (Join-Path $script:assetRepoRoot 'scripts/pre.ps1') -Value 'param($Context)'
+    }
+
+    It 'loads assets and every configured hook stage, including unknown stages' {
+        $config = @{
+            assets = @('scripts')
+            hooks  = @{ postDeploy = @('scripts/post.ps1'); futureStage = @('scripts/pre.ps1') }
+        }
+
+        $configuration = Get-SetupDeploymentAssetAndHookConfiguration -Config $config
+
+        $configuration.Assets | Should -Be @('scripts')
+        $configuration.Hooks.Keys | Should -Contain 'postDeploy'
+        $configuration.Hooks.Keys | Should -Contain 'futureStage'
+        $configuration.Hooks['postDeploy'] | Should -Be @('scripts/post.ps1')
+    }
+
+    It 'returns empty collections when assets and hooks are absent' {
+        $configuration = Get-SetupDeploymentAssetAndHookConfiguration -Config @{}
+
+        $configuration.Assets.Count | Should -Be 0
+        $configuration.Hooks.Count | Should -Be 0
+    }
+
+    It 'accepts repository-relative paths and rejects unsafe or unsupported paths' {
+        Get-SetupDeploymentRepositoryPathError -Path 'scripts/post.ps1' | Should -BeNullOrEmpty
+        Get-SetupDeploymentRepositoryPathError -Path 'scripts/' | Should -BeNullOrEmpty
+        Get-SetupDeploymentRepositoryPathError -Path '[alm]/custom/hook.ps1' -AllowAlmPlaceholder | Should -BeNullOrEmpty
+        Get-SetupDeploymentRepositoryPathError -Path '[ALM]/custom/hook.ps1' -AllowAlmPlaceholder | Should -BeNullOrEmpty
+        Get-SetupDeploymentRepositoryPathError -Path '' | Should -Match 'empty'
+        Get-SetupDeploymentRepositoryPathError -Path '/etc/hook.ps1' | Should -Match 'relative'
+        Get-SetupDeploymentRepositoryPathError -Path 'C:\hooks\hook.ps1' | Should -Match 'relative'
+        Get-SetupDeploymentRepositoryPathError -Path '../outside.ps1' | Should -Match '\.\.'
+        Get-SetupDeploymentRepositoryPathError -Path './scripts/post.ps1' | Should -Match '"\."'
+        Get-SetupDeploymentRepositoryPathError -Path 'scripts//post.ps1' | Should -Match 'empty segments'
+        Get-SetupDeploymentRepositoryPathError -Path 'scripts/*.ps1' | Should -Match 'wildcard'
+        Get-SetupDeploymentRepositoryPathError -Path '[alm]/hook.ps1' | Should -Match 'only for hook'
+        Get-SetupDeploymentRepositoryPathError -Path '[alm]' -AllowAlmPlaceholder | Should -Match 'after \[alm\]'
+        Get-SetupDeploymentRepositoryPathError -Path 'scripts/[alm]/x.ps1' -AllowAlmPlaceholder | Should -Match 'first path segment'
+    }
+
+    It 'reports missing assets, missing hook files and hooks that are not packaged' {
+        $configuration = [pscustomobject]@{
+            Assets = @('scripts', 'missing-folder')
+            Hooks  = [ordered]@{
+                postDeploy = @('scripts/post.ps1', 'custom/absent.ps1')
+            }
+        }
+
+        $issues = @(Get-SetupDeploymentAssetAndHookIssue -RepositoryRoot $script:assetRepoRoot -Configuration $configuration)
+
+        ($issues | Where-Object { $_.Area -eq 'Asset' -and $_.Path -eq 'missing-folder' }).Message | Should -Match 'does not exist'
+        ($issues | Where-Object { $_.Path -eq 'custom/absent.ps1' -and $_.Message -match 'does not exist' }) | Should -Not -BeNullOrEmpty
+        ($issues | Where-Object { $_.Path -eq 'custom/absent.ps1' -and $_.Message -match 'not packaged' }) | Should -Not -BeNullOrEmpty
+        ($issues | Where-Object { $_.Path -eq 'scripts/post.ps1' }) | Should -BeNullOrEmpty
+    }
+
+    It 'reports a hook that is not packaged even when the file exists' {
+        $configuration = [pscustomobject]@{
+            Assets = @('scripts/pre.ps1')
+            Hooks  = [ordered]@{ preDeploy = @('scripts/post.ps1') }
+        }
+
+        $issues = @(Get-SetupDeploymentAssetAndHookIssue -RepositoryRoot $script:assetRepoRoot -Configuration $configuration)
+
+        $issues.Count | Should -Be 1
+        $issues[0].Message | Should -Match 'not packaged'
+    }
+
+    It 'treats a hook inside a configured data folder as packaged' {
+        $configuration = [pscustomobject]@{
+            Assets = @()
+            Hooks  = [ordered]@{ postDeploy = @('data/contact/post.ps1') }
+        }
+        New-Item -ItemType Directory -Path (Join-Path $script:assetRepoRoot 'data/contact') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $script:assetRepoRoot 'data/contact/post.ps1') -Value 'param($Context)'
+
+        @(Get-SetupDeploymentAssetAndHookIssue -RepositoryRoot $script:assetRepoRoot -Configuration $configuration -DataPath @('data/contact')) | Should -BeNullOrEmpty
+        $unpackaged = @(Get-SetupDeploymentAssetAndHookIssue -RepositoryRoot $script:assetRepoRoot -Configuration $configuration)
+        $unpackaged[0].Message | Should -Match 'not packaged'
+    }
+
+    It 'does not require [alm] hooks to be packaged or found in the application repository' {
+        $configuration = [pscustomobject]@{
+            Assets = @()
+            Hooks  = [ordered]@{ postExport = @('[alm]/custom-hooks/shared.ps1') }
+        }
+
+        @(Get-SetupDeploymentAssetAndHookIssue -RepositoryRoot $script:assetRepoRoot -Configuration $configuration) | Should -BeNullOrEmpty
+    }
+
+    It 'reports unknown hook stages that the runtime never invokes' {
+        $configuration = [pscustomobject]@{
+            Assets = @()
+            Hooks  = [ordered]@{ preDeployy = @('scripts/post.ps1') }
+        }
+
+        $issues = @(Get-SetupDeploymentAssetAndHookIssue -RepositoryRoot $script:assetRepoRoot -Configuration $configuration)
+
+        $issues.Count | Should -Be 1
+        $issues[0].Message | Should -Match 'Unknown hook stage'
+    }
+
+    It 'previews changed hook stages and assets, treating reordering as a change' {
+        $current = [pscustomobject]@{
+            Assets = @('scripts')
+            Hooks  = [ordered]@{ postDeploy = @('scripts/post.ps1'); preDeploy = @('scripts/pre.ps1', 'scripts/post.ps1') }
+        }
+        $proposed = [pscustomobject]@{
+            Assets = @('scripts', 'custom')
+            Hooks  = [ordered]@{ postDeploy = @('scripts/post.ps1'); preDeploy = @('scripts/post.ps1', 'scripts/pre.ps1') }
+        }
+
+        $changes = Get-SetupDeploymentAssetAndHookChange -Current $current -Proposed $proposed
+
+        $changes.ChangedHookStages | Should -Be @('preDeploy')
+        $changes.AddedAssets | Should -Be @('custom')
+        $changes.RemovedAssets.Count | Should -Be 0
+        $changes.HasChanges | Should -BeTrue
+    }
+
+    It 'reports no changes for identical configurations' {
+        $configuration = [pscustomobject]@{ Assets = @('scripts'); Hooks = [ordered]@{ postDeploy = @('scripts/post.ps1') } }
+
+        $changes = Get-SetupDeploymentAssetAndHookChange -Current $configuration -Proposed $configuration
+
+        $changes.HasChanges | Should -BeFalse
+        $changes.ChangedHookStages.Count | Should -Be 0
+    }
+
+    It 'writes assets and hooks while preserving unrelated configuration and comments' {
+        $path = Join-Path $TestDrive 'write-assets.psd1'
+        Set-Content -LiteralPath $path -Value @'
+@{
+    # provider comment
+    provider = 'GitHub'
+    assets = @('old')
+    hooks = @{
+        postDeploy = @('old/post.ps1')
+    }
+    branches = @{ main = @{} }
+}
+'@
+        $configuration = [pscustomobject]@{
+            Assets = @('scripts')
+            Hooks  = [ordered]@{ postDeploy = @('scripts/post.ps1'); preBuild = @('[alm]/custom-hooks/build.ps1') }
+        }
+
+        Set-AlmDeploymentAssetsAndHooksInFile -ConfigPath $path -Configuration $configuration | Should -BeTrue
+
+        $content = Get-Content -LiteralPath $path -Raw
+        $content | Should -Match '# provider comment'
+        $content | Should -Match "provider = 'GitHub'"
+        $content | Should -Match 'branches = '
+        $written = Import-PowerShellDataFile -LiteralPath $path
+        $written.assets | Should -Be @('scripts')
+        $written.hooks['postDeploy'] | Should -Be @('scripts/post.ps1')
+        $written.hooks['preBuild'] | Should -Be @('[alm]/custom-hooks/build.ps1')
+    }
+
+    It 'does not write when WhatIf is requested' {
+        $path = Join-Path $TestDrive 'whatif-assets.psd1'
+        Set-Content -LiteralPath $path -Value "@{`n    provider = 'GitHub'`n}`n"
+        $before = Get-FileHash -LiteralPath $path
+        $configuration = [pscustomobject]@{ Assets = @('scripts'); Hooks = [ordered]@{} }
+
+        Set-AlmDeploymentAssetsAndHooksInFile -ConfigPath $path -Configuration $configuration -WhatIf | Should -BeFalse
+        (Get-FileHash -LiteralPath $path).Hash | Should -Be $before.Hash
+    }
+
+    It 'shows configured assets and hook stages in the editor table' {
+        $configuration = [pscustomobject]@{
+            Assets = @('scripts')
+            Hooks  = [ordered]@{ postDeploy = @('scripts/post.ps1'); notAStage = @('scripts/pre.ps1') }
+        }
+
+        { Show-SetupDeploymentAssetAndHookTable -Configuration $configuration } | Should -Not -Throw
+    }
+
+    It 'summarizes assets and hook stages for the setup map' {
+        Get-SetupDeploymentAssetAndHookSummary -Configuration ([pscustomobject]@{ Assets = @(); Hooks = [ordered]@{} }) |
+            Should -Be 'Not configured'
+        Get-SetupDeploymentAssetAndHookSummary -Configuration ([pscustomobject]@{ Assets = @('scripts'); Hooks = [ordered]@{ postDeploy = @('scripts/post.ps1'); preBuild = @('scripts/pre.ps1') } }) |
+            Should -Be '1 asset; 2 hook stages: postDeploy, preBuild'
+        Get-SetupDeploymentAssetAndHookSummary -Configuration ([pscustomobject]@{ Assets = @('scripts', 'custom'); Hooks = [ordered]@{ postDeploy = @('scripts/post.ps1') } }) |
+            Should -Be '2 assets; 1 hook stage: postDeploy'
+    }
+
+    It 'creates subitems for configured assets and stages with a direct add action' {
+        $configuration = [pscustomobject]@{
+            Assets = @('scripts')
+            Hooks  = [ordered]@{ postDeploy = @('scripts/post.ps1'); notAStage = @('scripts/pre.ps1') }
+        }
+
+        $items = @(Get-SetupDeploymentAssetAndHookMenuItems -Configuration $configuration)
+
+        $items.Count | Should -Be 4
+        $items.Label | Should -Be @(
+            'Assets: scripts'
+            'Hook postDeploy: scripts/post.ps1'
+            'Unsupported hook stage notAStage: scripts/pre.ps1'
+            'Configure assets and hooks'
+        )
+        $items.Icon | Should -Be @('asset', 'hook', 'warning', 'plus')
+        $items[1].Target.Kind | Should -Be 'Hook'
+        $items[1].Target.Stage | Should -Be 'postDeploy'
+        $items[3].Target.Kind | Should -Be 'Editor'
+    }
+
+    It 'offers only the add action when no assets or hooks are configured' {
+        $items = @(Get-SetupDeploymentAssetAndHookMenuItems -Configuration ([pscustomobject]@{ Assets = @(); Hooks = [ordered]@{} }))
+
+        $items.Count | Should -Be 1
+        $items[0].Label | Should -Be 'Add assets or hooks'
+        $items[0].Icon | Should -Be 'plus'
+    }
+
+    It 'reports a setup-map warning while asset or hook errors remain' {
+        $configuration = [pscustomobject]@{
+            Assets = @('missing-folder')
+            Hooks  = [ordered]@{}
+        }
+
+        $warning = Get-SetupDeploymentAssetAndHookWarning `
+            -Configuration $configuration `
+            -RepositoryRoot $script:assetRepoRoot
+
+        $warning | Should -Match 'Fix 1 asset or hook issue'
+        $warning | Should -Match 'does not exist'
+        Get-SetupDeploymentAssetAndHookWarning `
+            -Configuration ([pscustomobject]@{ Assets = @('scripts'); Hooks = [ordered]@{} }) `
+            -RepositoryRoot $script:assetRepoRoot | Should -BeNullOrEmpty
+    }
+
+    It 'accepts a shared [alm] hook path after validation' {
+        Mock Select-FromMenu { 1 } # Use a shared [alm] script
+        Mock Read-TextWithDefault { '[alm]/custom-hooks/shared.ps1' }
+
+        Read-SetupDeploymentHookScriptPath `
+            -Stage 'postDeploy' `
+            -RepositoryRoot $script:assetRepoRoot `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef 'test' | Should -Be '[alm]/custom-hooks/shared.ps1'
+        Should -Invoke Read-TextWithDefault -Times 1 -Exactly -ParameterFilter {
+            [string]::IsNullOrEmpty($DefaultValue)
+        }
+    }
+
+    It 'rejects an invalid shared [alm] path and asks again' {
+        Mock Select-FromMenu { 1 } # Use a shared [alm] script
+        $script:assetPathQueue = [System.Collections.Generic.Queue[string]]::new()
+        $script:assetPathQueue.Enqueue('../outside.ps1')
+        $script:assetPathQueue.Enqueue('[alm]/custom-hooks/shared.ps1')
+        Mock Read-TextWithDefault { $script:assetPathQueue.Dequeue() }
+
+        Read-SetupDeploymentHookScriptPath `
+            -Stage 'postDeploy' `
+            -RepositoryRoot $script:assetRepoRoot `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef 'test' | Should -Be '[alm]/custom-hooks/shared.ps1'
+    }
+
+    It 'edits assets and a hook stage through the menus and reports the change' {
+        $stages = @(Get-SetupDeploymentHookStageName)
+        $postIndex = 1 + $stages.IndexOf('postDeploy')
+        $doneIndex = 1 + $stages.Count
+        $script:assetMenuQueue = [System.Collections.Generic.Queue[object]]::new()
+        # Assets Add > Back; postDeploy Add > Back; Done.
+        foreach ($choice in @(0, 0, 3, $postIndex, 0, 3, $doneIndex)) { $script:assetMenuQueue.Enqueue($choice) }
+        Mock Write-Section {}
+        Mock Select-FromMenu { $script:assetMenuQueue.Dequeue() }
+        Mock Read-SetupDeploymentRepositoryPath { 'scripts' }
+        Mock Read-SetupDeploymentHookScriptPath { 'scripts/post.ps1' }
+        $configuration = [pscustomobject]@{ Assets = @(); Hooks = [ordered]@{} }
+
+        $result = Invoke-SetupDeploymentAssetAndHookEditor `
+            -RepositoryRoot $script:assetRepoRoot `
+            -Configuration $configuration `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef 'test'
+
+        $result.Changed | Should -BeTrue
+        $result.Configuration.Assets | Should -Be @('scripts')
+        $result.Configuration.Hooks['postDeploy'] | Should -Be @('scripts/post.ps1')
+        $result.Issues.Count | Should -Be 0
+        $configuration.Assets.Count | Should -Be 0
+    }
+
+    It 'opens the asset menu directly from a setup-map subitem' {
+        Mock Write-Section {}
+        $script:assetMenuQueue = [System.Collections.Generic.Queue[object]]::new()
+        $script:assetMenuQueue.Enqueue(0) # Add an asset
+        Mock Select-FromMenu { $script:assetMenuQueue.Dequeue() }
+        Mock Read-SetupDeploymentRepositoryPath { 'scripts' }
+        $configuration = [pscustomobject]@{ Assets = @(); Hooks = [ordered]@{} }
+
+        $result = Invoke-SetupDeploymentAssetAndHookEditor `
+            -RepositoryRoot $script:assetRepoRoot `
+            -Configuration $configuration `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef 'test' `
+            -InitialEditTarget ([pscustomobject]@{ Kind = 'Assets' })
+
+        $result.Configuration.Assets | Should -Be @('scripts')
+    }
+
+    It 'reorders hook scripts from the stage menu' {
+        $stages = @(Get-SetupDeploymentHookStageName)
+        $postIndex = 1 + $stages.IndexOf('postDeploy')
+        $doneIndex = 1 + $stages.Count
+        $script:assetMenuQueue = [System.Collections.Generic.Queue[object]]::new()
+        # postDeploy > Move a script down > select the first script > Back > Done.
+        foreach ($choice in @($postIndex, 3, 0, 5, $doneIndex)) { $script:assetMenuQueue.Enqueue($choice) }
+        Mock Write-Section {}
+        Mock Select-FromMenu { $script:assetMenuQueue.Dequeue() }
+        $configuration = [pscustomobject]@{
+            Assets = @()
+            Hooks  = [ordered]@{ postDeploy = @('scripts/post.ps1', 'scripts/pre.ps1') }
+        }
+
+        $result = Invoke-SetupDeploymentAssetAndHookEditor `
+            -RepositoryRoot $script:assetRepoRoot `
+            -Configuration $configuration `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef 'test'
+
+        $result.Configuration.Hooks['postDeploy'] | Should -Be @('scripts/pre.ps1', 'scripts/post.ps1')
+        $result.Changed | Should -BeTrue
+    }
+
+    It 'removes unsupported hook stages that the runtime never invokes' {
+        $stages = @(Get-SetupDeploymentHookStageName)
+        $unsupportedIndex = 1 + $stages.Count
+        $doneIndex = 1 + $stages.Count
+        $script:assetMenuQueue = [System.Collections.Generic.Queue[object]]::new()
+        # Remove unsupported stage > select it > Done (index shifts down after removal).
+        foreach ($choice in @($unsupportedIndex, 0, $doneIndex)) { $script:assetMenuQueue.Enqueue($choice) }
+        Mock Write-Section {}
+        Mock Select-FromMenu { $script:assetMenuQueue.Dequeue() }
+        Mock Read-YesNo { $true }
+        $configuration = [pscustomobject]@{
+            Assets = @()
+            Hooks  = [ordered]@{ notAStage = @('scripts/pre.ps1') }
+        }
+
+        $result = Invoke-SetupDeploymentAssetAndHookEditor `
+            -RepositoryRoot $script:assetRepoRoot `
+            -Configuration $configuration `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef 'test'
+
+        $result.Configuration.Hooks.Contains('notAStage') | Should -BeFalse
+        $result.Changed | Should -BeTrue
+    }
+
+    It 'reopens the repository browser after an invalid or non-file selection' {
+        $script:assetPathQueue = [System.Collections.Generic.Queue[string]]::new()
+        $script:assetPathQueue.Enqueue('')
+        $script:assetPathQueue.Enqueue('scripts')
+        $script:assetPathQueue.Enqueue('scripts/post.ps1')
+        Mock Select-SetupRepositoryPath { $script:assetPathQueue.Dequeue() }
+
+        Read-SetupDeploymentRepositoryPath `
+            -RepositoryRoot $script:assetRepoRoot `
+            -Title 'Choose a hook script' `
+            -RequireFile `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef 'test' | Should -Be 'scripts/post.ps1'
+    }
+
+    It 'accepts a folder when a file is not required' {
+        Mock Select-SetupRepositoryPath { 'scripts' }
+
+        Read-SetupDeploymentRepositoryPath `
+            -RepositoryRoot $script:assetRepoRoot `
+            -Title 'Choose an asset' `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef 'test' | Should -Be 'scripts'
+    }
+
+    It 'removes and clears assets after confirmation' {
+        $script:assetMenuQueue = [System.Collections.Generic.Queue[object]]::new()
+        $script:assetMenuQueue.Enqueue(1) # Remove an asset
+        $script:assetMenuQueue.Enqueue(0) # Select scripts
+        $script:assetMenuQueue.Enqueue(3) # Back
+        Mock Select-FromMenu { $script:assetMenuQueue.Dequeue() }
+        Mock Read-YesNo { $true }
+        $configuration = [pscustomobject]@{ Assets = @('scripts', 'custom'); Hooks = [ordered]@{} }
+
+        Invoke-SetupDeploymentAssetsMenu `
+            -RepositoryRoot $script:assetRepoRoot `
+            -Configuration $configuration `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef 'test'
+
+        $configuration.Assets | Should -Be @('custom')
+    }
+
+    It 'removes and clears hook scripts after confirmation' {
+        $script:assetMenuQueue = [System.Collections.Generic.Queue[object]]::new()
+        $script:assetMenuQueue.Enqueue(1) # Remove a script
+        $script:assetMenuQueue.Enqueue(0) # Select the first script
+        $script:assetMenuQueue.Enqueue(3) # Back
+        Mock Select-FromMenu { $script:assetMenuQueue.Dequeue() }
+        Mock Read-YesNo { $true }
+        $configuration = [pscustomobject]@{
+            Assets = @()
+            Hooks  = [ordered]@{ postDeploy = @('scripts/post.ps1', 'scripts/pre.ps1') }
+        }
+
+        Invoke-SetupDeploymentHookStageMenu `
+            -Stage 'postDeploy' `
+            -RepositoryRoot $script:assetRepoRoot `
+            -Configuration $configuration `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef 'test'
+
+        $configuration.Hooks['postDeploy'] | Should -Be @('scripts/pre.ps1')
+
+        $script:assetMenuQueue.Enqueue(2) # Clear all scripts
+        $script:assetMenuQueue.Enqueue(1) # Back
+        Invoke-SetupDeploymentHookStageMenu `
+            -Stage 'postDeploy' `
+            -RepositoryRoot $script:assetRepoRoot `
+            -Configuration $configuration `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef 'test'
+
+        $configuration.Hooks.Contains('postDeploy') | Should -BeFalse
+    }
+
+    It 'returns null when the editor is cancelled' {
+        Mock Write-Section {}
+        Mock Select-FromMenu { $null }
+        $configuration = [pscustomobject]@{ Assets = @(); Hooks = [ordered]@{} }
+
+        Invoke-SetupDeploymentAssetAndHookEditor `
+            -RepositoryRoot $script:assetRepoRoot `
+            -Configuration $configuration `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef 'test' | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Setup runtime dependencies' {
+    BeforeAll {
+        # Filtered runs do not execute the shared renderer fixture; define only the
+        # members these table tests call when neither the real nor the shared fake
+        # Spectre types are loaded.
+        if (-not ('Spectre.Console.Table' -as [type])) {
+            Add-Type -TypeDefinition @'
+namespace Spectre.Console.Rendering { public interface IRenderable {} }
+namespace Spectre.Console {
+    public class Markup : Rendering.IRenderable { public Markup(string text) {} }
+    public class TableColumn { public TableColumn(string text) {} }
+    public class Table {
+        public System.Collections.Generic.List<Rendering.IRenderable[]> Rows = new System.Collections.Generic.List<Rendering.IRenderable[]>();
+        public void AddColumn(TableColumn column) {}
+    }
+    public static class AnsiConsole { public static void Write(object value) {} }
+}
+'@
+        }
+
+        function Get-SetupRuntimeDependencyTestDefaultsFile {
+            param([Parameter(Mandatory)][string]$Path)
+            Set-Content -LiteralPath $Path -Value @'
+@{
+    scriptDependencies = @{
+        'Rnwood.Dataverse.Data.PowerShell' = '3.5.5'
+        'Az.Accounts' = '5.5.0'
+    }
+    pacCliVersion = '2.16.1'
+    nugetDependencies = @{
+        DotLiquid = '2.3.260'
+    }
+    nodeVersion = '26'
+}
+'@ -NoNewline
+            return $Path
+        }
+    }
+
+    BeforeEach {
+        Mock Initialize-SpectreConsole {}
+        Mock Write-Section {}
+        $script:runtimeMenuAnswers = [System.Collections.Generic.Queue[object]]::new()
+        $script:runtimeTextAnswers = [System.Collections.Generic.Queue[string]]::new()
+        $script:runtimeMenuItems = @()
+        Mock Select-FromMenu {
+            if ($script:runtimeMenuAnswers.Count -eq 0) { throw "Unexpected menu: $Title" }
+            $script:runtimeMenuItems = @($Items)
+            $answer = $script:runtimeMenuAnswers.Dequeue()
+            if ($answer -is [scriptblock]) { $answer = & $answer $Items }
+            $index = [array]::IndexOf($Items, $answer)
+            if ($index -lt 0) { throw "Unavailable answer '$answer' in '$Title': $($Items -join ', ')" }
+            $index
+        }
+        Mock Read-TextWithDefault {
+            if ($script:runtimeTextAnswers.Count -eq 0) { throw "Unexpected text prompt: $Prompt" }
+            $script:runtimeTextAnswers.Dequeue()
+        }
+        Mock Read-YesNo { $true }
+        $script:runtimeDefaultsPath = Get-SetupRuntimeDependencyTestDefaultsFile -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N') + '.psd1'))
+        $script:runtimeDefaults = Get-SetupRuntimeDependencyDefaults -Path $script:runtimeDefaultsPath
+    }
+
+    It 'reads shared versions and dependency maps' {
+        $script:runtimeDefaults.IsAvailable | Should -BeTrue
+        $script:runtimeDefaults.PacCliVersion | Should -Be '2.16.1'
+        $script:runtimeDefaults.NodeVersion | Should -Be '26'
+        $script:runtimeDefaults.ScriptDependencies['Rnwood.Dataverse.Data.PowerShell'] | Should -Be '3.5.5'
+        $script:runtimeDefaults.ScriptDependencies['Az.Accounts'] | Should -Be '5.5.0'
+        $script:runtimeDefaults.NuGetDependencies['DotLiquid'] | Should -Be '2.3.260'
+    }
+
+    It 'reports unavailable shared defaults without failing the setup menu' {
+        $defaults = Get-SetupRuntimeDependencyDefaults -Path (Join-Path $TestDrive 'missing-defaults.psd1')
+
+        $defaults.IsAvailable | Should -BeFalse
+        $defaults.PacCliVersion | Should -Be ''
+        @($defaults.ScriptDependencies.Keys).Count | Should -Be 0
+        $issue = @(Get-SetupRuntimeDependencyIssue -Configuration (Get-SetupRuntimeDependencyConfiguration -Config @{}) -Defaults $defaults)
+        @($issue | Where-Object Key -eq 'sharedDefaults').Count | Should -Be 1
+    }
+
+    It 'reads explicit application values only and preserves map order' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{
+            pacCliVersion = ''
+            nodeVersion = '22'
+            scriptDependencies = [ordered]@{ 'Z.Module' = '2.0.0'; 'A.Module' = '1.0.0' }
+            nugetDependencies = @{ 'Some.Package' = '9.9.9' }
+            unrelated = 'keep'
+        }
+
+        $configuration.PacCliVersion | Should -Be ''
+        $configuration.NodeVersion | Should -Be '22'
+        @($configuration.ScriptDependencies.Keys) | Should -Be @('Z.Module', 'A.Module')
+        $configuration.NuGetDependencies['Some.Package'] | Should -Be '9.9.9'
+    }
+
+    It 'records dependency values that are not hashtables' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{
+            scriptDependencies = 'not-a-map'
+            nugetDependencies = @('a')
+        }
+
+        $configuration.ScriptDependenciesShapeError | Should -Match 'hashtable'
+        $configuration.NuGetDependenciesShapeError | Should -Match 'hashtable'
+        $errors = @(Get-SetupRuntimeDependencyIssue -Configuration $configuration -Defaults $script:runtimeDefaults | Where-Object Severity -eq 'Error')
+        $errors.Count | Should -Be 2
+    }
+
+    It 'validates <Kind> selector <Value>' -ForEach @(
+        @{ Kind = 'PacCliVersion'; Value = ''; Valid = $true }
+        @{ Kind = 'PacCliVersion'; Value = 'prerelease'; Valid = $true }
+        @{ Kind = 'PacCliVersion'; Value = '2.16.1'; Valid = $true }
+        @{ Kind = 'PacCliVersion'; Value = '2.16.1-preview.1'; Valid = $true }
+        @{ Kind = 'PacCliVersion'; Value = '2.16'; Valid = $false }
+        @{ Kind = 'PacCliVersion'; Value = 'latest'; Valid = $false }
+        @{ Kind = 'NodeVersion'; Value = '26'; Valid = $true }
+        @{ Kind = 'NodeVersion'; Value = '26.3.1'; Valid = $true }
+        @{ Kind = 'NodeVersion'; Value = '26.3'; Valid = $false }
+        @{ Kind = 'NodeVersion'; Value = 'v26'; Valid = $true }
+        @{ Kind = 'ScriptDependency'; Value = ''; Valid = $true }
+        @{ Kind = 'ScriptDependency'; Value = 'prerelease'; Valid = $true }
+        @{ Kind = 'ScriptDependency'; Value = '1.2.3'; Valid = $true }
+        @{ Kind = 'ScriptDependency'; Value = '1.2.3-beta.1'; Valid = $true }
+        @{ Kind = 'ScriptDependency'; Value = '1.*'; Valid = $false }
+        @{ Kind = 'ScriptDependency'; Value = '1.2.3 - 2.0.0'; Valid = $false }
+        @{ Kind = 'NuGetDependency'; Value = '2.3.260'; Valid = $true }
+        @{ Kind = 'NuGetDependency'; Value = '2.3.260+build.1'; Valid = $true }
+        @{ Kind = 'NuGetDependency'; Value = '[2.3.260]'; Valid = $false }
+        @{ Kind = 'NuGetDependency'; Value = 'latest'; Valid = $false }
+    ) {
+        $errorText = Get-SetupRuntimeDependencyVersionError -Kind $Kind -Value $Value
+        if ($Valid) {
+            $errorText | Should -BeNullOrEmpty
+        }
+        else {
+            $errorText | Should -Not -BeNullOrEmpty
+        }
+    }
+
+    It 'rejects a shared module below the bundled minimum' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{
+            scriptDependencies = @{ 'Rnwood.Dataverse.Data.PowerShell' = '3.5.4' }
+        }
+
+        $errors = @(Get-SetupRuntimeDependencyIssue -Configuration $configuration -Defaults $script:runtimeDefaults | Where-Object Severity -eq 'Error')
+        $errors.Count | Should -Be 1
+        $errors[0].Key | Should -Be 'scriptDependencies'
+        $errors[0].Message | Should -Match 'lower than the shared minimum'
+        { Assert-SetupRuntimeDependencyConfiguration -Configuration $configuration -Defaults $script:runtimeDefaults } |
+            Should -Throw '*lower than the shared minimum*'
+    }
+
+    It 'accepts the shared minimum or a higher module version' {
+        foreach ($version in @('3.5.5', '3.6.0', '4.0.0-preview.1')) {
+            $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{
+                scriptDependencies = @{ 'Rnwood.Dataverse.Data.PowerShell' = $version }
+            }
+            @(Get-SetupRuntimeDependencyIssue -Configuration $configuration -Defaults $script:runtimeDefaults | Where-Object Severity -eq 'Error').Count |
+                Should -Be 0
+        }
+    }
+
+    It 'warns about lock files, caches and modules outside the shared defaults' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{
+            pacCliVersion = '2.15.0'
+            nodeVersion = '22'
+            scriptDependencies = @{ 'Custom.Module' = '1.0.0' }
+            nugetDependencies = @{ 'Custom.Package' = '1.0.0' }
+        }
+
+        $warnings = @(Get-SetupRuntimeDependencyIssue -Configuration $configuration -Defaults $script:runtimeDefaults | Where-Object Severity -eq 'Warning')
+        $warningText = $warnings.Message -join ' '
+        $warningText | Should -Match 'scriptDependencies.lock.json'
+        $warningText | Should -Match 'cache'
+        $warningText | Should -Match 'not provided by the shared defaults'
+        Get-SetupRuntimeDependencyWarning -Configuration $configuration -Defaults $script:runtimeDefaults | Should -Be ''
+    }
+
+    It 'rejects invalid NuGet identifiers and versions' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{
+            nugetDependencies = [ordered]@{
+                'bad package' = '1.0.0'
+                'Good.Package' = 'not-a-version'
+            }
+        }
+
+        $errors = @(Get-SetupRuntimeDependencyIssue -Configuration $configuration -Defaults $script:runtimeDefaults | Where-Object Severity -eq 'Error')
+        $errors.Count | Should -Be 2
+        ($errors.Message -join ' ') | Should -Match 'must start with a letter or digit'
+        ($errors.Message -join ' ') | Should -Match 'exact version'
+    }
+
+    It 'reports the first dependency error for the setup map warning' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{ pacCliVersion = 'latest' }
+
+        Get-SetupRuntimeDependencyWarning -Configuration $configuration -Defaults $script:runtimeDefaults |
+            Should -Match 'Fix 1 runtime dependency issue'
+        Get-SetupRuntimeDependencyWarning -Configuration (Get-SetupRuntimeDependencyConfiguration -Config @{}) -Defaults $script:runtimeDefaults |
+            Should -Be ''
+    }
+
+    It 'summarizes shared and explicit dependency values' {
+        $shared = Get-SetupRuntimeDependencyConfiguration -Config @{}
+        Get-SetupRuntimeDependencyStepSummary -Item PacCliVersion -Configuration $shared -Defaults $script:runtimeDefaults |
+            Should -Be 'Shared default (2.16.1)'
+        Get-SetupRuntimeDependencyStepSummary -Item NodeVersion -Configuration $shared -Defaults $script:runtimeDefaults |
+            Should -Be 'Shared default (26)'
+        Get-SetupRuntimeDependencyStepSummary -Item ScriptDependencies -Configuration $shared -Defaults $script:runtimeDefaults |
+            Should -Be '2 shared module(s)'
+        Get-SetupRuntimeDependencyStepSummary -Item NuGetDependencies -Configuration $shared -Defaults $script:runtimeDefaults |
+            Should -Be '1 shared package(s)'
+
+        $explicit = Get-SetupRuntimeDependencyConfiguration -Config @{
+            pacCliVersion = ''
+            nodeVersion = '22'
+            scriptDependencies = @{ 'A.Module' = '1.0.0'; 'B.Module' = '2.0.0' }
+            nugetDependencies = @{ 'A.Package' = '3.0.0' }
+        }
+        Get-SetupRuntimeDependencyStepSummary -Item PacCliVersion -Configuration $explicit -Defaults $script:runtimeDefaults |
+            Should -Be 'latest stable'
+        Get-SetupRuntimeDependencyStepSummary -Item NodeVersion -Configuration $explicit -Defaults $script:runtimeDefaults |
+            Should -Be '22'
+        $scriptSummary = Get-SetupRuntimeDependencyStepSummary -Item ScriptDependencies -Configuration $explicit -Defaults $script:runtimeDefaults
+        $scriptSummary | Should -Match 'A\.Module = 1\.0\.0'
+        $scriptSummary | Should -Match 'B\.Module = 2\.0\.0'
+        Get-SetupRuntimeDependencySummary -Configuration $explicit -Defaults $script:runtimeDefaults |
+            Should -Match 'PAC CLI: latest stable; Node.js: 22; Azure CLI: shared default; Bicep CLI: shared default; Terraform CLI: shared default; Modules: 2 overrides; NuGet: 1 override'
+    }
+
+    It 'copies a dependency configuration and detects every change' {
+        $original = Get-SetupRuntimeDependencyConfiguration -Config @{
+            pacCliVersion = '2.16.1'
+            nodeVersion = '26'
+            scriptDependencies = [ordered]@{ 'A.Module' = '1.0.0'; 'B.Module' = '2.0.0' }
+            nugetDependencies = @{ 'A.Package' = '3.0.0' }
+        }
+        $copy = Copy-SetupRuntimeDependencyConfiguration -Configuration $original
+
+        Test-SetupRuntimeDependencyEqual -Original $original -Proposed $copy | Should -BeTrue
+        $copy.PacCliVersion = '2.15.0'
+        Test-SetupRuntimeDependencyEqual -Original $original -Proposed $copy | Should -BeFalse
+        $copy = Copy-SetupRuntimeDependencyConfiguration -Configuration $original
+        $copy.ScriptDependencies['A.Module'] = '1.0.1'
+        Test-SetupRuntimeDependencyEqual -Original $original -Proposed $copy | Should -BeFalse
+        $copy = Copy-SetupRuntimeDependencyConfiguration -Configuration $original
+        $copy.NuGetDependencies.Clear()
+        $copy.NuGetDependencies['A.Package'] = '3.0.0'
+        Test-SetupRuntimeDependencyEqual -Original $original -Proposed $copy | Should -BeTrue
+        $copy.NuGetDependencies.Remove('A.Package')
+        Test-SetupRuntimeDependencyEqual -Original $original -Proposed $copy | Should -BeFalse
+
+        # Unset means inherit and an explicit empty string means latest stable.
+        $inherited = Get-SetupRuntimeDependencyConfiguration -Config @{}
+        $latestStable = Copy-SetupRuntimeDependencyConfiguration -Configuration $inherited
+        $latestStable.PacCliVersion = ''
+        $latestStable.NodeVersion = ''
+        Test-SetupRuntimeDependencyEqual -Original $inherited -Proposed $latestStable | Should -BeFalse
+        Test-SetupRuntimeDependencyEqual -Original $latestStable -Proposed $inherited | Should -BeFalse
+    }
+
+    It 'edits and resets the PAC CLI version' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{}
+        foreach ($answer in @('Set exact version', 'Reset to shared default', 'Use latest stable (empty)', 'Use latest prerelease', 'Back to advanced settings')) {
+            $script:runtimeMenuAnswers.Enqueue($answer)
+        }
+        foreach ($answer in @('2.15.0')) { $script:runtimeTextAnswers.Enqueue($answer) }
+
+        [void](Invoke-SetupRuntimeDependencyEditor -Item PacCliVersion -Configuration $configuration -Defaults $script:runtimeDefaults)
+        $configuration.PacCliVersion | Should -Be 'prerelease'
+
+        $script:runtimeMenuAnswers.Enqueue('Reset to shared default')
+        $script:runtimeMenuAnswers.Enqueue('Back to advanced settings')
+        [void](Invoke-SetupRuntimeDependencyEditor -Item PacCliVersion -Configuration $configuration -Defaults $script:runtimeDefaults)
+        $configuration.PacCliVersion | Should -BeNullOrEmpty
+        $script:runtimeMenuAnswers.Count | Should -Be 0
+        $script:runtimeTextAnswers.Count | Should -Be 0
+    }
+
+    It 'returns from a dependency editor without unwinding the wizard' {
+        # Select-FromMenu treats a literal 'Back' item as wizard navigation and throws
+        # before the step action can compare the edited state, so every nested editor
+        # needs its own label.
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{}
+        $script:runtimeMenuAnswers.Enqueue('Back to advanced settings')
+
+        $result = Invoke-SetupRuntimeDependencyEditor -Item NodeVersion -Configuration $configuration -Defaults $script:runtimeDefaults
+
+        [object]::ReferenceEquals($result, $configuration) | Should -BeTrue
+        $script:runtimeMenuItems | Should -Contain 'Back to advanced settings'
+        $script:runtimeMenuItems | Should -Not -Contain 'Back'
+        $script:runtimeMenuAnswers.Count | Should -Be 0
+    }
+
+    It 'records an edit made before the nested editor navigates back' {
+        $state = [pscustomobject]@{
+            RuntimeDependencies        = Get-SetupRuntimeDependencyConfiguration -Config @{}
+            RuntimeDependencyDefaults  = $script:runtimeDefaults
+            RuntimeDependenciesChanged = $false
+        }
+        Set-Variable -Name SetupCommandBindingOverrides -Scope Global -Value @{
+            'Invoke-SetupRuntimeDependencyEditor' = {
+                param($Item, $Configuration, $Defaults, $HelpDocRelativePath, $HelpRef)
+                $null = @($Item, $Defaults, $HelpDocRelativePath, $HelpRef)
+                $Configuration.NodeVersion = '22'
+                throw [System.InvalidOperationException]::new('__ALM4DATAVERSE_WIZARD_BACK__')
+            }
+        }
+        try {
+            $step = New-SetupRuntimeDependencyWizardStep -Item NodeVersion -Name 'Node.js version' -WizardState $state
+            { & $step.Action } | Should -Throw
+        }
+        finally {
+            Remove-Variable -Name SetupCommandBindingOverrides -Scope Global -ErrorAction SilentlyContinue
+        }
+
+        # The editor mutates the shared state in place, so the step must still mark the
+        # edit as changed even though the back marker stopped the normal return path.
+        $state.RuntimeDependencies.NodeVersion | Should -Be '22'
+        $state.RuntimeDependenciesChanged | Should -BeTrue
+    }
+
+    It 'keeps the PAC CLI version when an exact version is invalid' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{ pacCliVersion = '2.16.1' }
+        foreach ($answer in @('Set exact version', 'Back to advanced settings')) { $script:runtimeMenuAnswers.Enqueue($answer) }
+        $script:runtimeTextAnswers.Enqueue('not-a-version')
+
+        [void](Invoke-SetupRuntimeDependencyEditor -Item PacCliVersion -Configuration $configuration -Defaults $script:runtimeDefaults)
+
+        $configuration.PacCliVersion | Should -Be '2.16.1'
+        $script:runtimeMenuAnswers.Count | Should -Be 0
+        $script:runtimeTextAnswers.Count | Should -Be 0
+    }
+
+    It 'normalizes and resets the Node.js version' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{}
+        foreach ($answer in @('Set version', 'Reset to shared default', 'Back to advanced settings')) { $script:runtimeMenuAnswers.Enqueue($answer) }
+        $script:runtimeTextAnswers.Enqueue('v22.14.0')
+
+        [void](Invoke-SetupRuntimeDependencyEditor -Item NodeVersion -Configuration $configuration -Defaults $script:runtimeDefaults)
+        $configuration.NodeVersion | Should -BeNullOrEmpty
+        $script:runtimeMenuAnswers.Count | Should -Be 0
+        $script:runtimeTextAnswers.Count | Should -Be 0
+    }
+
+    It 'keeps the Node.js version when a major or exact version is invalid' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{ nodeVersion = '26' }
+        foreach ($answer in @('Set version', 'Back to advanced settings')) { $script:runtimeMenuAnswers.Enqueue($answer) }
+        $script:runtimeTextAnswers.Enqueue('22.1')
+
+        [void](Invoke-SetupRuntimeDependencyEditor -Item NodeVersion -Configuration $configuration -Defaults $script:runtimeDefaults)
+
+        $configuration.NodeVersion | Should -Be '26'
+    }
+
+    It 'adds, updates and removes PowerShell module overrides' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{
+            scriptDependencies = [ordered]@{ 'A.Module' = '1.0.0' }
+        }
+        $removeModule = { param($items) @($items | Where-Object { $_ -eq 'A.Module' })[0] }
+        foreach ($answer in @(
+                'Add or update a module'
+                'Add or update a module'
+                'Add or update a module'
+                'Remove a module override'
+                $removeModule
+                'Back to advanced settings'
+            )) { $script:runtimeMenuAnswers.Enqueue($answer) }
+        # First add B, then update A above the shared defaults, then try an invalid
+        # version for the shared module so the previous value is retained.
+        foreach ($answer in @('B.Module', '2.0.0', 'A.Module', '1.5.0', 'Rnwood.Dataverse.Data.PowerShell', '3.5.4')) {
+            $script:runtimeTextAnswers.Enqueue($answer)
+        }
+
+        [void](Invoke-SetupRuntimeDependencyEditor -Item ScriptDependencies -Configuration $configuration -Defaults $script:runtimeDefaults)
+
+        @($configuration.ScriptDependencies.Keys) | Should -Be @('B.Module')
+        $configuration.ScriptDependencies['B.Module'] | Should -Be '2.0.0'
+        $configuration.ScriptDependencies.Contains('Rnwood.Dataverse.Data.PowerShell') | Should -BeFalse
+        $script:runtimeMenuAnswers.Count | Should -Be 0
+        $script:runtimeTextAnswers.Count | Should -Be 0
+    }
+
+    It 'preserves shared module entries that are not overridden' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{}
+        $script:runtimeMenuAnswers.Enqueue('Add or update a module')
+        $script:runtimeMenuAnswers.Enqueue('Back to advanced settings')
+        $script:runtimeTextAnswers.Enqueue('PnP.PowerShell')
+        $script:runtimeTextAnswers.Enqueue('1.12.0')
+
+        [void](Invoke-SetupRuntimeDependencyEditor -Item ScriptDependencies -Configuration $configuration -Defaults $script:runtimeDefaults)
+
+        $configuration.ScriptDependencies['PnP.PowerShell'] | Should -Be '1.12.0'
+        @($configuration.ScriptDependencies.Keys).Count | Should -Be 1
+        { Set-AlmConfigRuntimeDependenciesInFile -ConfigPath (Join-Path $TestDrive 'unused.psd1') -Configuration $configuration -Defaults $script:runtimeDefaults -WhatIf } |
+            Should -Not -Throw
+    }
+
+    It 'resets every module override after confirmation' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{
+            scriptDependencies = @{ 'A.Module' = '1.0.0'; 'B.Module' = '2.0.0' }
+        }
+        $script:runtimeMenuAnswers.Enqueue('Reset module overrides to shared defaults')
+        $script:runtimeMenuAnswers.Enqueue('Back to advanced settings')
+
+        [void](Invoke-SetupRuntimeDependencyEditor -Item ScriptDependencies -Configuration $configuration -Defaults $script:runtimeDefaults)
+
+        @($configuration.ScriptDependencies.Keys).Count | Should -Be 0
+        Should -Invoke Read-YesNo -Times 1 -Exactly
+    }
+
+    It 'adds, updates and removes NuGet overrides and rejects invalid versions' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{}
+        $removePackage = { param($items) @($items | Where-Object { $_ -eq 'A.Package' })[0] }
+        foreach ($answer in @(
+                'Add or update a package'
+                'Add or update a package'
+                'Add or update a package'
+                'Remove a package override'
+                $removePackage
+                'Back to advanced settings'
+            )) { $script:runtimeMenuAnswers.Enqueue($answer) }
+        foreach ($answer in @('A.Package', '1.0.0', 'A.Package', '1.1.0', 'B.Package', 'not-a-version')) {
+            $script:runtimeTextAnswers.Enqueue($answer)
+        }
+
+        [void](Invoke-SetupRuntimeDependencyEditor -Item NuGetDependencies -Configuration $configuration -Defaults $script:runtimeDefaults)
+
+        @($configuration.NuGetDependencies.Keys).Count | Should -Be 0
+        $script:runtimeMenuAnswers.Count | Should -Be 0
+        $script:runtimeTextAnswers.Count | Should -Be 0
+    }
+
+    It 'resets every NuGet override and keeps shared packages enabled' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{
+            nugetDependencies = @{ 'A.Package' = '1.0.0' }
+        }
+        $script:runtimeMenuAnswers.Enqueue('Reset NuGet overrides to shared defaults')
+        $script:runtimeMenuAnswers.Enqueue('Back to advanced settings')
+
+        [void](Invoke-SetupRuntimeDependencyEditor -Item NuGetDependencies -Configuration $configuration -Defaults $script:runtimeDefaults)
+
+        @($configuration.NuGetDependencies.Keys).Count | Should -Be 0
+        $script:runtimeDefaults.NuGetDependencies['DotLiquid'] | Should -Be '2.3.260'
+    }
+
+    It 'preserves other dependency items when one item is edited' {
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{
+            pacCliVersion = '2.15.0'
+            scriptDependencies = @{ 'A.Module' = '1.0.0' }
+        }
+        $script:runtimeMenuAnswers.Enqueue('Set version')
+        $script:runtimeMenuAnswers.Enqueue('Back to advanced settings')
+        $script:runtimeTextAnswers.Enqueue('22')
+
+        [void](Invoke-SetupRuntimeDependencyEditor -Item NodeVersion -Configuration $configuration -Defaults $script:runtimeDefaults)
+
+        $configuration.PacCliVersion | Should -Be '2.15.0'
+        $configuration.ScriptDependencies['A.Module'] | Should -Be '1.0.0'
+    }
+
+    It 'writes explicit values and removes keys reset to shared defaults' {
+        $path = Join-Path $TestDrive 'alm-config.psd1'
+        @'
+@{
+    provider = 'GitHub'
+    # keep this comment
+    pacCliVersion = '2.15.0'
+    nodeVersion = '22'
+    scriptDependencies = @{
+        'A.Module' = '1.0.0'
+    }
+    unrelated = 'keep'
+}
+'@ | Set-Content -LiteralPath $path -NoNewline
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config (Import-PowerShellDataFile -LiteralPath $path)
+        $configuration.PacCliVersion = $null
+        $configuration.NodeVersion = '26'
+        $configuration.ScriptDependencies['B.Module'] = '2.0.0'
+        $configuration.NuGetDependencies['DotLiquid'] = '2.3.260'
+
+        Set-AlmConfigRuntimeDependenciesInFile -ConfigPath $path -Configuration $configuration -Defaults $script:runtimeDefaults | Should -BeTrue
+
+        $content = Get-Content -LiteralPath $path -Raw
+        $content | Should -Not -Match 'pacCliVersion'
+        $content | Should -Match '# keep this comment'
+        $content | Should -Match "unrelated = 'keep'"
+        # Root entries stay at four spaces, so a rewritten or inserted map keeps its
+        # entries at eight spaces and its closing brace at four.
+        $content | Should -Match "(?m)^    scriptDependencies = @\{\r?\n        'A\.Module' = '1\.0\.0'\r?\n        'B\.Module' = '2\.0\.0'\r?\n    \}"
+        $content | Should -Match "(?m)^    nugetDependencies = @\{\r?\n        'DotLiquid' = '2\.3\.260'\r?\n    \}"
+        $updated = Import-PowerShellDataFile -LiteralPath $path
+        $updated.nodeVersion | Should -Be '26'
+        $updated.scriptDependencies['A.Module'] | Should -Be '1.0.0'
+        $updated.scriptDependencies['B.Module'] | Should -Be '2.0.0'
+        $updated.nugetDependencies['DotLiquid'] | Should -Be '2.3.260'
+    }
+
+    It 'leaves an unchanged dependency map and its comments intact' {
+        $path = Join-Path $TestDrive 'alm-config-preserve-map.psd1'
+        @'
+@{
+    provider = 'GitHub'
+    scriptDependencies = @{
+        # pinned by the application team
+        'A.Module' = '1.0.0'
+    }
+}
+'@ | Set-Content -LiteralPath $path -NoNewline
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config (Import-PowerShellDataFile -LiteralPath $path)
+        $configuration.PacCliVersion = '2.16.1'
+
+        Set-AlmConfigRuntimeDependenciesInFile -ConfigPath $path -Configuration $configuration -Defaults $script:runtimeDefaults | Should -BeTrue
+
+        $content = Get-Content -LiteralPath $path -Raw
+        $content | Should -Match '# pinned by the application team'
+        $content | Should -Match "'A.Module' = '1.0.0'"
+        $updated = Import-PowerShellDataFile -LiteralPath $path
+        $updated.pacCliVersion | Should -Be '2.16.1'
+        $updated.scriptDependencies['A.Module'] | Should -Be '1.0.0'
+    }
+
+    It 'keeps an existing empty dependency map when it is unchanged' {
+        $path = Join-Path $TestDrive 'alm-config-empty-map.psd1'
+        Set-Content -LiteralPath $path -Value "@{`n    provider = 'GitHub'`n    scriptDependencies = @{}`n}`n" -NoNewline
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config (Import-PowerShellDataFile -LiteralPath $path)
+        $configuration.NodeVersion = '26'
+
+        Set-AlmConfigRuntimeDependenciesInFile -ConfigPath $path -Configuration $configuration -Defaults $script:runtimeDefaults | Should -BeTrue
+
+        $updated = Import-PowerShellDataFile -LiteralPath $path
+        $updated.ContainsKey('scriptDependencies') | Should -BeTrue
+        @($updated.scriptDependencies.Keys).Count | Should -Be 0
+        $updated.nodeVersion | Should -Be '26'
+    }
+
+    It 'writes and then removes an explicit latest-stable selector' {
+        $path = Join-Path $TestDrive 'alm-config-latest-stable.psd1'
+        Set-Content -LiteralPath $path -Value "@{`n    provider = 'GitHub'`n}`n" -NoNewline
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{}
+
+        $configuration.PacCliVersion = ''
+        Set-AlmConfigRuntimeDependenciesInFile -ConfigPath $path -Configuration $configuration -Defaults $script:runtimeDefaults | Should -BeTrue
+        (Import-PowerShellDataFile -LiteralPath $path).pacCliVersion | Should -Be ''
+
+        $configuration.PacCliVersion = $null
+        Set-AlmConfigRuntimeDependenciesInFile -ConfigPath $path -Configuration $configuration -Defaults $script:runtimeDefaults | Should -BeTrue
+        (Import-PowerShellDataFile -LiteralPath $path).ContainsKey('pacCliVersion') | Should -BeFalse
+    }
+
+    It 'removes every dependency key when each value is reset' {
+        $path = Join-Path $TestDrive 'alm-config-reset.psd1'
+        @'
+@{
+    pacCliVersion = '2.15.0'
+    nodeVersion = '22'
+    scriptDependencies = @{ 'A.Module' = '1.0.0' }
+    nugetDependencies = @{ 'A.Package' = '1.0.0' }
+}
+'@ | Set-Content -LiteralPath $path -NoNewline
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config (Import-PowerShellDataFile -LiteralPath $path)
+        $configuration.PacCliVersion = $null
+        $configuration.NodeVersion = $null
+        $configuration.ScriptDependencies = [ordered]@{}
+        $configuration.NuGetDependencies = [ordered]@{}
+
+        Set-AlmConfigRuntimeDependenciesInFile -ConfigPath $path -Configuration $configuration -Defaults $script:runtimeDefaults | Should -BeTrue
+
+        $updated = Import-PowerShellDataFile -LiteralPath $path
+        $updated.ContainsKey('pacCliVersion') | Should -BeFalse
+        $updated.ContainsKey('nodeVersion') | Should -BeFalse
+        $updated.ContainsKey('scriptDependencies') | Should -BeFalse
+        $updated.ContainsKey('nugetDependencies') | Should -BeFalse
+    }
+
+    It 'restores shared defaults after a reset and follows changed defaults' {
+        $path = Join-Path $TestDrive 'alm-config-shared-default.psd1'
+        Set-Content -LiteralPath $path -Value "@{`n    pacCliVersion = '2.15.0'`n}`n" -NoNewline
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config (Import-PowerShellDataFile -LiteralPath $path)
+        $configuration.PacCliVersion = $null
+        Set-AlmConfigRuntimeDependenciesInFile -ConfigPath $path -Configuration $configuration -Defaults $script:runtimeDefaults | Should -BeTrue
+
+        $reloaded = Get-SetupRuntimeDependencyConfiguration -Config (Import-PowerShellDataFile -LiteralPath $path)
+        $reloaded.PacCliVersion | Should -BeNullOrEmpty
+        Get-SetupRuntimeDependencyStepSummary -Item PacCliVersion -Configuration $reloaded -Defaults $script:runtimeDefaults |
+            Should -Be 'Shared default (2.16.1)'
+
+        $changedDefaultsPath = Join-Path $TestDrive 'changed-defaults.psd1'
+        Set-Content -LiteralPath $changedDefaultsPath -Value "@{`n    pacCliVersion = '2.17.0'`n}" -NoNewline
+        $changedDefaults = Get-SetupRuntimeDependencyDefaults -Path $changedDefaultsPath
+        Get-SetupRuntimeDependencyStepSummary -Item PacCliVersion -Configuration $reloaded -Defaults $changedDefaults |
+            Should -Be 'Shared default (2.17.0)'
+    }
+
+    It 'declines to write invalid dependencies or under WhatIf' {
+        $path = Join-Path $TestDrive 'alm-config-invalid.psd1'
+        Set-Content -LiteralPath $path -Value "@{`n    provider = 'GitHub'`n}`n" -NoNewline
+        $before = (Get-FileHash -LiteralPath $path).Hash
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{ pacCliVersion = 'latest' }
+
+        { Set-AlmConfigRuntimeDependenciesInFile -ConfigPath $path -Configuration $configuration -Defaults $script:runtimeDefaults } |
+            Should -Throw '*invalid value*'
+        (Get-FileHash -LiteralPath $path).Hash | Should -Be $before
+
+        $configuration.PacCliVersion = '2.16.1'
+        Set-AlmConfigRuntimeDependenciesInFile -ConfigPath $path -Configuration $configuration -Defaults $script:runtimeDefaults -WhatIf |
+            Should -BeFalse
+        (Get-FileHash -LiteralPath $path).Hash | Should -Be $before
+    }
+
+    It 'inserts dependency keys into an existing configuration' {
+        $path = Join-Path $TestDrive 'alm-config-insert.psd1'
+        Set-Content -LiteralPath $path -Value "@{`n    provider = 'GitHub'`n}`n" -NoNewline
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{
+            pacCliVersion = '2.15.0'
+            nodeVersion = '22'
+            scriptDependencies = @{ 'A.Module' = '1.0.0' }
+            nugetDependencies = @{ 'A.Package' = '1.0.0' }
+        }
+
+        Set-AlmConfigRuntimeDependenciesInFile -ConfigPath $path -Configuration $configuration -Defaults $script:runtimeDefaults | Should -BeTrue
+
+        $updated = Import-PowerShellDataFile -LiteralPath $path
+        $updated.pacCliVersion | Should -Be '2.15.0'
+        $updated.nodeVersion | Should -Be '22'
+        $updated.scriptDependencies['A.Module'] | Should -Be '1.0.0'
+        $updated.nugetDependencies['A.Package'] | Should -Be '1.0.0'
+        $updated.provider | Should -Be 'GitHub'
+    }
+
+    It 'rejects writing and removing the same dependency key' {
+        $path = Join-Path $TestDrive 'alm-config-conflict.psd1'
+        Set-Content -LiteralPath $path -Value "@{`n    provider = 'GitHub'`n}`n" -NoNewline
+
+        { Set-AlmConfigSetupSettingsInFile -ConfigPath $path -Settings @{ pacCliVersion = '2.16.1' } -RemoveSetting @('pacCliVersion') } |
+            Should -Throw '*cannot be written and removed*'
+    }
+
+    It 'renders the dependency table for the browser host' {
+        Mock Get-SetupWebHost { [pscustomobject]@{ Active = $true } }
+        Mock Add-SetupWebContentBlock { $script:runtimeWebBlocks += ,$Block }
+        $script:runtimeWebBlocks = @()
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{ nodeVersion = '22' }
+
+        Show-SetupRuntimeDependencyTable -Configuration $configuration -Defaults $script:runtimeDefaults
+
+        $script:runtimeWebBlocks.Count | Should -Be 1
+        $script:runtimeWebBlocks[0].columns | Should -Be @('Setting', 'Repository override', 'Shared default', 'Used by')
+        $nodeRow = @($script:runtimeWebBlocks[0].rows | Where-Object { $_[0] -eq 'Node.js version' })[0]
+        $nodeRow[1] | Should -Be '22'
+        $nodeRow[2] | Should -Be '26'
+        $nodeRow[3] | Should -Match 'BUILD, IMPORT'
+    }
+
+    It 'renders the dependency table in the console' {
+        Mock Get-SetupWebHost { $null }
+        $configuration = Get-SetupRuntimeDependencyConfiguration -Config @{}
+
+        { Show-SetupRuntimeDependencyTable -Configuration $configuration -Defaults $script:runtimeDefaults } | Should -Not -Throw
+    }
+
+    It 'creates a complete Advanced step that reports edits' {
+        $wizardState = [pscustomobject]@{
+            RuntimeDependencies = Get-SetupRuntimeDependencyConfiguration -Config @{}
+            RuntimeDependencyDefaults = $script:runtimeDefaults
+            RuntimeDependenciesChanged = $false
+        }
+        Set-Variable -Name SetupCommandBindingOverrides -Scope Global -Value @{
+            'Invoke-SetupRuntimeDependencyEditor' = {
+                [CmdletBinding()]
+                param($Item, $Configuration, $Defaults, $HelpDocRelativePath, $HelpRef)
+                $null = @($Item, $Defaults, $HelpDocRelativePath, $HelpRef)
+                $Configuration.NodeVersion = '22'
+                $Configuration
+            }
+        }
+        try {
+            $step = New-SetupRuntimeDependencyWizardStep -Item NodeVersion -Name 'Node.js version' -WizardState $wizardState -HelpRef 'test'
+
+            $step.IsComplete | Should -BeTrue
+            (& $step.Summary) | Should -Be 'Shared default (26)'
+
+            & $step.Action
+        }
+        finally {
+            Remove-Variable -Name SetupCommandBindingOverrides -Scope Global -ErrorAction SilentlyContinue
+        }
+
+        $wizardState.RuntimeDependencies.NodeVersion | Should -Be '22'
+        $wizardState.RuntimeDependenciesChanged | Should -BeTrue
+        (& $step.Summary) | Should -Be '22'
+    }
+}
+Describe 'Setup build, export and deployment tuning' {
+    BeforeAll {
+        $script:tuningDefaultsPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'alm-config-defaults.psd1'
+    }
+
+    BeforeEach {
+        $script:tuningMenuAnswers = [System.Collections.Generic.Queue[object]]::new()
+        $script:tuningTextAnswers = [System.Collections.Generic.Queue[string]]::new()
+    }
+
+    It 'mirrors the shared defaults file' {
+        $defaults = Get-SetupBuildExportTuningDefaultSettings
+        $shared = Import-PowerShellDataFile $script:tuningDefaultsPath
+
+        $defaults['buildVersion.default'] | Should -Be $shared.buildVersion.default
+        $defaults['buildVersion.branches'].Count | Should -Be @($shared.buildVersion.branches.Keys).Count
+        $defaults['export.parallel'] | Should -Be $shared.export.parallel
+        $defaults['export.maxParallel'] | Should -Be $shared.export.maxParallel
+        $defaults['export.maxConcurrentOperations'] | Should -Be $shared.export.maxConcurrentOperations
+        $defaults['build.parallel'] | Should -Be $shared.build.parallel
+        $defaults['build.maxParallel'] | Should -Be $shared.build.maxParallel
+        $defaults['build.versionCollisionGuard'] | Should -Be $shared.build.versionCollisionGuard
+        $defaults['importTimeoutSeconds'] | Should -Be $shared.importTimeoutSeconds
+    }
+
+    It 'reads explicit overrides and treats omitted, null and blank values as inherited' {
+        $settings = Get-SetupBuildExportTuningSettings -Config @{
+            buildVersion         = @{ default = '2.1'; branches = @{ main = '3.0' } }
+            export               = @{ parallel = $false; maxParallel = ''; maxConcurrentOperations = 6 }
+            build                = @{ parallel = $null; maxParallel = 3; versionCollisionGuard = $false }
+            importTimeoutSeconds = 3600
+        }
+
+        $settings.Keys | Should -Be @(
+            'buildVersion.default'
+            'buildVersion.branches'
+            'export.parallel'
+            'export.maxConcurrentOperations'
+            'build.maxParallel'
+            'build.versionCollisionGuard'
+            'importTimeoutSeconds'
+        )
+        $settings['export.parallel'] | Should -BeFalse
+        $settings['build.versionCollisionGuard'] | Should -BeFalse
+        $settings['buildVersion.branches']['main'] | Should -Be '3.0'
+    }
+
+    It 'validates version formats, branch names and integer ranges' {
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'buildVersion.default' = '01.0' } } | Should -Throw '*buildVersion.default*'
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'buildVersion.default' = '1' } } | Should -Throw '*buildVersion.default*'
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'buildVersion.default' = '2147483648.0' } } | Should -Throw '*32-bit*'
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'export.maxParallel' = 9 } } | Should -Throw '*export.maxParallel*'
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'export.maxParallel' = '4' } } | Should -Throw '*export.maxParallel*'
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'export.parallel' = 'yes' } } | Should -Throw '*export.parallel*'
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'importTimeoutSeconds' = 0 } } | Should -Throw '*importTimeoutSeconds*'
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'unknown.setting' = 1 } } | Should -Throw '*not a supported*'
+        Test-SetupBuildExportTuningSettings -Settings @{
+            'buildVersion.default'           = '0.0'
+            'export.maxConcurrentOperations' = 8
+            'importTimeoutSeconds'           = 2147483647
+        } | Should -BeTrue
+    }
+
+    It 'validates branch override keys and versions' {
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'buildVersion.branches' = 'main' } } | Should -Throw '*hashtable*'
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'buildVersion.branches' = @{ '' = '1.0' } } } | Should -Throw '*non-empty*'
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'buildVersion.branches' = @{ 'refs/heads/main' = '1.0' } } } | Should -Throw '*not a ref*'
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'buildVersion.branches' = @{ 'feature//x' = '1.0' } } } | Should -Throw '*empty path segment*'
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'buildVersion.branches' = @{ 'feature x' = '1.0' } } } | Should -Throw '*whitespace*'
+        { Test-SetupBuildExportTuningSettings -Settings @{ 'buildVersion.branches' = @{ main = '1' } } } | Should -Throw "*branch 'main'*"
+        Test-SetupBuildExportTuningSettings -Settings @{ 'buildVersion.branches' = @{ main = '1.0'; 'release/1.x' = '1.4' } } | Should -BeTrue
+    }
+
+    It 'merges defaults with overrides and summarizes effective values' {
+        $settings = [ordered]@{
+            'buildVersion.default'  = '2.0'
+            'buildVersion.branches' = [ordered]@{ main = '3.0' }
+            'export.parallel'       = $false
+            'build.maxParallel'     = 6
+        }
+
+        $effective = Get-SetupBuildExportTuningEffectiveSettings -Settings $settings
+        $effective['buildVersion.default'] | Should -Be '2.0'
+        $effective['export.maxParallel'] | Should -Be 2
+
+        Get-SetupBuildExportTuningSummary -Settings $settings |
+            Should -Be 'Version 2.0 (1 branch override(s)); export sequential (max 2/4); build parallel (max 6, collision guard on); import timeout 10800s'
+        Get-SetupBuildExportTuningScopeSummary -Settings $settings -Scope Version | Should -Be '2.0; main=3.0'
+        Get-SetupBuildExportTuningScopeSummary -Settings $settings -Scope Export | Should -Be 'Sequential; max parallel 2; 4 concurrent operations'
+        Get-SetupBuildExportTuningScopeSummary -Settings $settings -Scope Build | Should -Be 'Parallel; max parallel 6; collision guard on'
+        Get-SetupBuildExportTuningScopeSummary -Settings $settings -Scope Import | Should -Be 'Import timeout 10800s'
+        Get-SetupBuildExportTuningWarning -Settings $settings | Should -BeNullOrEmpty
+    }
+
+    It 'reports invalid values without breaking the setup map' {
+        $settings = [ordered]@{ 'buildVersion.default' = '01.0' }
+
+        Get-SetupBuildExportTuningSummary -Settings $settings | Should -Match '^Invalid build, export or deployment tuning:'
+        Get-SetupBuildExportTuningScopeSummary -Settings $settings -Scope Version | Should -Match '^Invalid:'
+        Get-SetupBuildExportTuningScopeSummary -Settings $settings -Scope Export | Should -Not -Match '^Invalid:'
+        Get-SetupBuildExportTuningWarning -Settings $settings | Should -Match 'Fix 1 build, export or deployment setting'
+        { Show-SetupBuildExportTuningTable -Settings $settings } | Should -Not -Throw
+    }
+
+    It 'writes only changed settings and preserves unknown keys, comments and unrelated configuration' {
+        $configPath = Join-Path $TestDrive ([guid]::NewGuid().ToString('N') + '.psd1')
+        Set-Content -LiteralPath $configPath -Value @'
+@{
+    # keep root comment
+    buildVersion = @{
+        default = '1.0'
+        branches = @{
+            main = '2.0'
+        }
+    }
+    export = @{
+        parallel = $true
+        custom = 'keep' # keep sibling comment
+    }
+    dataJobs = @{
+        maxParallel = 4
+        auditTrail = 'keep'
+    }
+    solutions = @(@{ name = 'Core' })
+}
+'@
+        $settings = [ordered]@{
+            'buildVersion.default'           = '1.5'
+            'buildVersion.branches'          = [ordered]@{ main = '2.1'; 'release/1.x' = '1.4' }
+            'export.parallel'                = $true
+            'build.parallel'                 = $false
+            'build.maxParallel'              = 4
+            'build.versionCollisionGuard'    = $false
+            'importTimeoutSeconds'           = 9000
+        }
+
+        Set-AlmConfigBuildExportTuningInFile -ConfigPath $configPath -Settings $settings | Should -BeTrue
+        Set-AlmConfigBuildExportTuningInFile -ConfigPath $configPath -Settings $settings | Should -BeFalse
+
+        $saved = Import-PowerShellDataFile $configPath
+        $saved.buildVersion.default | Should -Be '1.5'
+        $saved.buildVersion.branches['main'] | Should -Be '2.1'
+        $saved.buildVersion.branches['release/1.x'] | Should -Be '1.4'
+        $saved.export.parallel | Should -BeTrue
+        $saved.export.custom | Should -Be 'keep'
+        $saved.build.parallel | Should -BeFalse
+        $saved.build.maxParallel | Should -Be 4
+        $saved.build.versionCollisionGuard | Should -BeFalse
+        $saved.importTimeoutSeconds | Should -Be 9000
+        $saved.dataJobs.maxParallel | Should -Be 4
+        $saved.dataJobs.auditTrail | Should -Be 'keep'
+        $saved.solutions[0].name | Should -Be 'Core'
+        $raw = Get-Content -LiteralPath $configPath -Raw
+        $raw | Should -Match '# keep root comment'
+        $raw | Should -Match '# keep sibling comment'
+    }
+
+    It 'removes reset overrides and keeps unknown sibling keys' {
+        $configPath = Join-Path $TestDrive ([guid]::NewGuid().ToString('N') + '.psd1')
+        Set-Content -LiteralPath $configPath -Value @'
+@{
+    buildVersion = @{
+        default = '1.0'
+        branches = @{ main = '2.0' }
+    }
+    export = @{
+        parallel = $false
+        custom = 'keep'
+    }
+    importTimeoutSeconds = 3600
+    dataJobs = @{
+        maxParallel = 4
+    }
+}
+'@
+
+        Set-AlmConfigBuildExportTuningInFile -ConfigPath $configPath -Settings ([ordered]@{}) | Should -BeTrue
+
+        $saved = Import-PowerShellDataFile $configPath
+        $saved.ContainsKey('buildVersion') | Should -BeFalse
+        $saved.ContainsKey('importTimeoutSeconds') | Should -BeFalse
+        $saved.export.custom | Should -Be 'keep'
+        $saved.export.ContainsKey('parallel') | Should -BeFalse
+        $saved.dataJobs.maxParallel | Should -Be 4
+    }
+
+    It 'creates a missing configuration and inserts missing blocks' {
+        $configPath = Join-Path $TestDrive ([guid]::NewGuid().ToString('N') + '.psd1')
+
+        { Set-AlmConfigBuildExportTuningInFile `
+                -ConfigPath $configPath `
+                -Settings ([ordered]@{ 'build.total' = 1 }) `
+                -CreateIfMissing } | Should -Throw '*Unsupported build, export or deployment tuning setting*'
+        Test-Path -LiteralPath $configPath | Should -BeFalse
+
+        Set-AlmConfigBuildExportTuningInFile `
+            -ConfigPath $configPath `
+            -Settings ([ordered]@{ 'export.maxParallel' = 5 }) `
+            -CreateIfMissing | Should -BeTrue
+
+        $saved = Import-PowerShellDataFile $configPath
+        $saved.export.maxParallel | Should -Be 5
+    }
+
+    It 'supports WhatIf without changing the file' {
+        $configPath = Join-Path $TestDrive ([guid]::NewGuid().ToString('N') + '.psd1')
+        Set-Content -LiteralPath $configPath -Value '@{}'
+        $before = Get-Content -LiteralPath $configPath -Raw
+
+        Set-AlmConfigBuildExportTuningInFile -ConfigPath $configPath -Settings ([ordered]@{ 'build.parallel' = $false }) -WhatIf | Should -BeFalse
+        Get-Content -LiteralPath $configPath -Raw | Should -Be $before
+    }
+
+    It 'keeps the previous value when a typed integer is invalid' {
+        Mock Select-FromMenu { $script:tuningMenuAnswers.Dequeue() }
+        Mock Read-TextWithDefault { $script:tuningTextAnswers.Dequeue() }
+        foreach ($answer in @(1, 4)) { $script:tuningMenuAnswers.Enqueue($answer) }
+        $script:tuningTextAnswers.Enqueue('not-a-number')
+        $settings = [ordered]@{ 'export.maxParallel' = 3 }
+
+        $result = Invoke-SetupBuildExportTuningEditor `
+            -Settings $settings `
+            -Scope Export `
+            -HelpDocRelativePath 'docs/setup/build-export-tuning.md' `
+            -HelpRef 'test'
+
+        $result['export.maxParallel'] | Should -Be 3
+        Should -Invoke Read-TextWithDefault -Times 1 -Exactly
+    }
+
+    It 'edits an integer and resets it with empty input' {
+        Mock Select-FromMenu { $script:tuningMenuAnswers.Dequeue() }
+        Mock Read-TextWithDefault { $script:tuningTextAnswers.Dequeue() }
+        foreach ($answer in @(1, 1, 4)) { $script:tuningMenuAnswers.Enqueue($answer) }
+        $script:tuningTextAnswers.Enqueue('5')
+        $script:tuningTextAnswers.Enqueue('')
+        $settings = [ordered]@{}
+
+        $result = Invoke-SetupBuildExportTuningEditor `
+            -Settings $settings `
+            -Scope Export `
+            -HelpDocRelativePath 'docs/setup/build-export-tuning.md' `
+            -HelpRef 'test'
+
+        $result.Contains('export.maxParallel') | Should -BeFalse
+        $settings.Count | Should -Be 0
+    }
+
+    It 'offers a shipped-default reset only for an overridden Boolean' {
+        Mock Select-FromMenu { $script:tuningMenuAnswers.Dequeue() }
+        # Overridden: Use shipped default, then not overridden: false, then Done.
+        foreach ($answer in @(0, 0, 0, 1, 4)) { $script:tuningMenuAnswers.Enqueue($answer) }
+        $settings = [ordered]@{ 'export.parallel' = $true }
+
+        $result = Invoke-SetupBuildExportTuningEditor `
+            -Settings $settings `
+            -Scope Export `
+            -HelpDocRelativePath 'docs/setup/build-export-tuning.md' `
+            -HelpRef 'test'
+
+        $result['export.parallel'] | Should -BeFalse
+        Should -Invoke Select-FromMenu -Times 5 -Exactly
+    }
+
+    It 'adds, updates and removes branch overrides' {
+        Mock Select-FromMenu { $script:tuningMenuAnswers.Dequeue() }
+        Mock Read-TextWithDefault { $script:tuningTextAnswers.Dequeue() }
+        Mock Read-YesNo { $true }
+        # Version: branches > add > branch name > version > back > done.
+        foreach ($answer in @(1, 0, 3, 4)) { $script:tuningMenuAnswers.Enqueue($answer) }
+        $script:tuningTextAnswers.Enqueue('release/2.x')
+        $script:tuningTextAnswers.Enqueue('2.0')
+        $settings = [ordered]@{}
+
+        $result = Invoke-SetupBuildExportTuningEditor `
+            -Settings $settings `
+            -Scope Version `
+            -HelpDocRelativePath 'docs/setup/build-export-tuning.md' `
+            -HelpRef 'test'
+        $result['buildVersion.branches']['release/2.x'] | Should -Be '2.0'
+
+        # Version: branches > remove > select the entry > back > done.
+        foreach ($answer in @(1, 1, 0, 1, 4)) { $script:tuningMenuAnswers.Enqueue($answer) }
+        $result = Invoke-SetupBuildExportTuningEditor `
+            -Settings $result `
+            -Scope Version `
+            -HelpDocRelativePath 'docs/setup/build-export-tuning.md' `
+            -HelpRef 'test'
+        $result.Contains('buildVersion.branches') | Should -BeFalse
+    }
+
+    It 'resets a whole scope' {
+        Mock Select-FromMenu { $script:tuningMenuAnswers.Dequeue() }
+        foreach ($answer in @(3, 4)) { $script:tuningMenuAnswers.Enqueue($answer) }
+        $settings = [ordered]@{
+            'build.parallel'              = $false
+            'build.maxParallel'           = 6
+            'build.versionCollisionGuard' = $false
+            'export.parallel'             = $false
+        }
+
+        $result = Invoke-SetupBuildExportTuningEditor `
+            -Settings $settings `
+            -Scope Build `
+            -HelpDocRelativePath 'docs/setup/build-export-tuning.md' `
+            -HelpRef 'test'
+
+        $result.Keys | Should -Be @('export.parallel')
+    }
+
+    It 'returns the current draft when the editor menu is cancelled' {
+        Mock Select-FromMenu { $null }
+        $settings = [ordered]@{ 'importTimeoutSeconds' = 7200 }
+
+        $result = Invoke-SetupBuildExportTuningEditor `
+            -Settings $settings `
+            -Scope Import `
+            -HelpDocRelativePath 'docs/setup/build-export-tuning.md' `
+            -HelpRef 'test'
+
+        $result['importTimeoutSeconds'] | Should -Be 7200
+    }
+
+    It 'marks the Advanced wizard step changed when the editor returns a different value' {
+        $state = [pscustomobject]@{
+            BuildExportTuning        = [ordered]@{}
+            BuildExportTuningChanged = $false
+        }
+        Set-Variable -Name SetupCommandBindingOverrides -Scope Global -Value @{
+            'Invoke-SetupBuildExportTuningEditor' = {
+                param($Settings, $Scope, $HelpDocRelativePath, $HelpRef)
+                $null = @($Settings, $Scope, $HelpDocRelativePath, $HelpRef)
+                return [ordered]@{ 'export.maxParallel' = 6 }
+            }
+            'Get-SetupBuildExportTuningScopeSummary' = {
+                param($Settings, $Scope)
+                $null = @($Settings, $Scope)
+                'stubbed summary'
+            }
+        }
+        try {
+            $step = New-SetupBuildExportTuningWizardStep -Scope Export -Name 'Export concurrency' -WizardState $state -HelpRef 'test'
+            & $step.Summary | Should -Be 'stubbed summary'
+            & $step.Action
+        }
+        finally {
+            Remove-Variable -Name SetupCommandBindingOverrides -Scope Global -ErrorAction SilentlyContinue
+        }
+
+        $state.BuildExportTuning['export.maxParallel'] | Should -Be 6
+        $state.BuildExportTuningChanged | Should -BeTrue
+    }
+}
+
+Describe 'Configuration ownership reporting' {
+    It 'classifies managed, preserved and unsupported settings without executing values' {
+        $config = @{
+            provider            = 'GitHub'
+            repository          = 'owner/repo'
+            ref                 = 'main'
+            GitHubUseEnvironments = $true
+            buildValidation     = @{ baselineRelease = '@TEST'; handEdited = 'keep' }
+            branches            = @{
+                main = @{
+                    developmentEnvironment = 'Dev-main'
+                    deploymentEnvironments = @('TEST')
+                    customBranchSetting    = 'keep'
+                    buildValidation        = @{ environmentName = 'Build-main'; baselineRelease = '@TEST'; legacyFlag = $true }
+                }
+            }
+            solutions           = @(
+                @{
+                    name          = 'Core'
+                    deployUnmanaged = $false
+                    legacySetting = 'keep'
+                    mappings      = @(
+                        @{ type = 'Folder'; source = 'web'; destination = 'WebResources'; customMapping = 'keep' }
+                    )
+                }
+            )
+            data                = @(
+                @{ tableName = 'contact'; filterValues = @(@{ 'name:Like' = 'A%' }); unknownDataKey = 'keep' }
+            )
+            hooks               = @{ preDeploy = @(); notAStage = @() }
+            mysteryKey          = 42
+        }
+
+        $ownership = @(Get-SetupConfigurationOwnership -Configuration $config)
+
+        ($ownership | Where-Object Path -eq 'provider').Status | Should -Be 'Managed'
+        ($ownership | Where-Object Path -eq 'GitHubUseEnvironments').Status | Should -Be 'Managed'
+        ($ownership | Where-Object Path -eq 'branches[main].customBranchSetting').Status | Should -Be 'Preserved'
+        ($ownership | Where-Object Path -eq 'branches[main].buildValidation.legacyFlag').Status | Should -Be 'Preserved'
+        ($ownership | Where-Object Path -eq 'solutions[Core].legacySetting').Status | Should -Be 'Preserved'
+        ($ownership | Where-Object Path -eq 'solutions[Core].mappings[1].customMapping').Status | Should -Be 'Preserved'
+        ($ownership | Where-Object Path -eq 'data[contact].unknownDataKey').Status | Should -Be 'Preserved'
+        ($ownership | Where-Object Path -eq 'buildValidation.handEdited').Status | Should -Be 'Preserved'
+        ($ownership | Where-Object Path -eq 'hooks.notAStage').Status | Should -Be 'Unsupported'
+        ($ownership | Where-Object Path -eq 'mysteryKey').Status | Should -Be 'Unsupported'
+        @($ownership | Where-Object Path -eq 'branches[main].developmentEnvironment').Count | Should -Be 0
+
+        Get-SetupConfigurationOwnershipSummary -Ownership $ownership | Should -Match 'setup-managed'
+        Get-SetupConfigurationOwnershipWarning -Configuration $config | Should -Match 'unsupported setting'
+    }
+
+    It 'preserves unknown branch properties when serializing setup settings' {
+        $existing = @{
+            branches = @{
+                main = @{
+                    customBranchSetting = 'keep'
+                    buildValidation     = @{ legacyFlag = 'keep'; baselineRelease = '@PROD' }
+                }
+            }
+        }
+        $branchState = [pscustomobject]@{
+            BranchName                            = 'main'
+            DevEnvironmentConfiguration           = [pscustomobject]@{ ShortName = 'Dev-main' }
+            DeploymentEnvironments                = @([pscustomobject]@{ ShortName = 'TEST' })
+            BuildValidationEnabled                = $false
+            BuildValidationEnvironmentName        = ''
+            BuildValidationBaselineRelease        = ''
+            BuildValidationEnvironmentConfiguration = $null
+        }
+
+        $settings = Get-AlmSetupConfiguration `
+            -Provider GitHub `
+            -Repository 'owner/shared' `
+            -Ref 'main' `
+            -BranchStates @($branchState) `
+            -ExistingConfiguration $existing
+
+        $settings.branches.main.customBranchSetting | Should -Be 'keep'
+        $settings.branches.main.buildValidation.legacyFlag | Should -Be 'keep'
+        $settings.branches.main.buildValidation.baselineRelease | Should -Be ''
+    }
+
+    It 'renders ownership in the console without throwing' {
+        { Show-SetupConfigurationOwnership -Configuration @{ provider = 'GitHub'; mysteryKey = 1 } } | Should -Not -Throw
+    }
+
+    It 'renders ownership as a browser table block' {
+        $script:ownershipBlocks = [System.Collections.Generic.List[object]]::new()
+        Mock Get-SetupWebHost { [pscustomobject]@{ Server = $null } }
+        Mock Add-SetupWebContentBlock { $script:ownershipBlocks.Add($Block) }
+        Show-SetupConfigurationOwnership -Configuration @{ provider = 'GitHub'; mysteryKey = 1 }
+        $script:ownershipBlocks[0].type | Should -Be 'table'
+        $script:ownershipBlocks[0].rows.Count | Should -Be 1
+        Remove-Variable -Name ownershipBlocks -Scope Script -ErrorAction SilentlyContinue
+    }
+
+    It 'reports unreadable ownership files as guidance instead of failing' {
+        $path = Join-Path $TestDrive 'invalid-ownership.psd1'
+        Set-Content -LiteralPath $path -Value '@{ broken = '
+        { Show-SetupConfigurationOwnershipForPath -ConfigPath $path } | Should -Not -Throw
+        { Show-SetupConfigurationOwnershipForPath -ConfigPath (Join-Path $TestDrive 'missing.psd1') } | Should -Not -Throw
+    }
+
+    It 'handles absent and malformed nested configuration' {
+        @(Get-SetupConfigurationOwnership -Configuration $null).Count | Should -Be 0
+        Get-SetupConfigurationOwnershipWarning -Configuration @{} | Should -BeNullOrEmpty
+        $config = @{
+            branches   = 'not-a-map'
+            solutions  = @('string-entry')
+            data       = @('table-name')
+            dataJobs   = @{ maxParallel = 2; unknown = 1 }
+            hooks      = @{ preDeploy = @(); unknownStage = @() }
+            solutionCheck = @{ enabled = $true; unknownSetting = 1 }
+        }
+        $ownership = @(Get-SetupConfigurationOwnership -Configuration $config)
+        @($ownership | Where-Object Path -eq 'dataJobs.unknown').Count | Should -Be 1
+        @($ownership | Where-Object Path -eq 'solutionCheck.unknownSetting').Count | Should -Be 1
+        @($ownership | Where-Object Path -eq 'hooks.unknownStage').Status | Should -Be @('Unsupported')
+    }
+}
+
+Describe 'Legacy BUILD baseline tuning' {
+    It 'reads and validates the legacy baseline fallback' {
+        $settings = Get-SetupBuildExportTuningSettings -Config @{ buildValidation = @{ baselineRelease = '@TEST' } }
+        $settings['buildValidation.baselineRelease'] | Should -Be '@TEST'
+
+        { Test-SetupBuildExportTuningSettings -Settings ([ordered]@{ 'buildValidation.baselineRelease' = 'two words' }) } |
+            Should -Throw '*must not contain whitespace*'
+        Test-SetupBuildExportTuningSettings -Settings ([ordered]@{ 'buildValidation.baselineRelease' = '1.2.3' }) | Should -BeTrue
+    }
+
+    It 'updates the legacy baseline and preserves unknown siblings on reset' {
+        $configPath = Join-Path $TestDrive ('baseline-' + [guid]::NewGuid().ToString('N') + '.psd1')
+        Set-Content -LiteralPath $configPath -Value @'
+@{
+    buildValidation = @{
+        baselineRelease = '@TEST'
+        handEdited = 'keep'
+    }
+    unrelated = 'keep'
+}
+'@
+
+        Set-AlmConfigBuildExportTuningInFile -ConfigPath $configPath -Settings ([ordered]@{ 'buildValidation.baselineRelease' = '@PROD' })
+        $config = Import-PowerShellDataFile -LiteralPath $configPath
+        $config.buildValidation.baselineRelease | Should -Be '@PROD'
+        $config.buildValidation.handEdited | Should -Be 'keep'
+        $config.unrelated | Should -Be 'keep'
+
+        Set-AlmConfigBuildExportTuningInFile -ConfigPath $configPath -Settings ([ordered]@{})
+        $config = Import-PowerShellDataFile -LiteralPath $configPath
+        $config.buildValidation.ContainsKey('baselineRelease') | Should -BeFalse
+        $config.buildValidation.handEdited | Should -Be 'keep'
+    }
+}
+
+Describe 'Data entry advanced fields' {
+    It 'edits filters, write behavior, deletion and parameter overrides' {
+        $script:advancedMenuAnswers = [System.Collections.Generic.Queue[object]]::new()
+        $script:advancedTextAnswers = [System.Collections.Generic.Queue[object]]::new()
+        Mock Select-FromMenu {
+            $answer = $script:advancedMenuAnswers.Dequeue()
+            if ($answer -is [scriptblock]) { $answer = & $answer $Items }
+            $indices = @(
+                for ($index = 0; $index -lt @($Items).Count; $index++) {
+                    if ([string]$Items[$index] -like "$answer*") { $index }
+                }
+            )
+            if ($indices.Count -ne 1) { throw "Menu option '$answer' matched $($indices.Count) items in '$Title'." }
+            return $indices[0]
+        }
+        Mock Read-TextWithDefault {
+            if ($Prompt -like 'Filter values*' -or $Prompt -like 'Top records*') { return $script:advancedTextAnswers.Dequeue() }
+            return $DefaultValue
+        }
+        Mock Read-MultilineText { $script:advancedTextAnswers.Dequeue() }
+
+        foreach ($answer in @(
+                'Filter values'
+                'Active records only'
+                'Active records only: $true'
+                'Create/update behavior'
+                'No create: '
+                'No create: $true'
+                'Custom deletion scriptblock'
+                'Export parameter overrides'
+                'Done'
+            )) {
+            $script:advancedMenuAnswers.Enqueue($answer)
+        }
+        foreach ($value in @(
+                "@(@{ 'name:Like' = 'A%' })"
+                '{ param($Records) $Records }'
+                '@{ PageSize = 500 }'
+            )) {
+            $script:advancedTextAnswers.Enqueue($value)
+        }
+
+        $entry = @{ tableName = 'contact' }
+        $result = Invoke-SetupDataAdvancedFieldEditor -Entry $entry -HelpDocRelativePath 'docs/config/alm-config.md' -HelpRef stable
+
+        $result.filterValues[0]['name:Like'] | Should -Be 'A%'
+        $result.activeOnly | Should -BeTrue
+        $result.noCreate | Should -BeTrue
+        $result.onDelete | Should -BeOfType ([scriptblock])
+        $result.exportParameters.PageSize | Should -Be 500
+    }
+
+    It 'rejects an invalid match set without dropping the previous value' {
+        $script:invalidMatchAnswers = [System.Collections.Generic.Queue[int]]::new()
+        $script:invalidMatchAnswers.Enqueue(7) # Target matching
+        $script:invalidMatchAnswers.Enqueue(16) # Done
+        Mock Select-FromMenu { $script:invalidMatchAnswers.Dequeue() }
+        Mock Read-MultilineText { 'this-is-not-a-value = = ' }
+        $entry = @{ tableName = 'contact'; matchOn = @('name') }
+        $result = Invoke-SetupDataAdvancedFieldEditor -Entry $entry -HelpDocRelativePath 'docs/config/alm-config.md' -HelpRef stable
+        $result.matchOn | Should -Be @('name')
+    }
+}
+
+Describe 'Configuration setting data values' {
+    It 'parses scriptblocks and typed values without executing them' {
+        Mock Read-MultilineText { '{ param($Context) $Context.HookType }' }
+        $result = Read-SetupConfigurationSettingDataValue -Name 'customValue' -CurrentValue '$null' -HelpDocRelativePath 'docs/config/alm-config.md' -HelpRef stable
+        $result.Changed | Should -BeTrue
+        $result.Value | Should -BeOfType ([scriptblock])
+
+        (ConvertFrom-AlmSetupPowerShellDataValue -Text '$true') | Should -BeTrue
+        (ConvertFrom-AlmSetupPowerShellDataValue -Text '@(1, 2)') | Should -Be @(1, 2)
+        Format-AlmSetupPowerShellDataValue -Value { param() 1 } | Should -Match '^\{'
     }
 }

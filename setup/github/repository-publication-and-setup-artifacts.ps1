@@ -293,16 +293,28 @@ function Invoke-GitHubSetupArtifactGeneration {
         [Parameter(Mandatory)][string]$PromotionMode,
         [Parameter()][AllowNull()][array]$Solutions,
         [Parameter()][AllowNull()][array]$Data,
+        [Parameter()][AllowNull()]$DataJobSettings,
+        [Parameter()][AllowNull()][pscustomobject]$AssetsAndHooks,
         [Parameter()][AllowEmptyCollection()][array]$DeploymentEnvironments = @(),
         [Parameter()][AllowEmptyCollection()][array]$DeployWorkflowBranchDefinitions = @(),
         [Parameter()][bool]$BuildValidationEnabled = $false,
         [Parameter()][AllowEmptyString()][string]$BuildValidationEnvironmentName = '',
-        [Parameter()][AllowEmptyString()][string]$BuildValidationBaselineRelease = '',
         [Parameter()][System.Collections.IDictionary]$BuildValidationEnvironments = @{},
         [Parameter()][System.Collections.IDictionary]$SetupSettings,
         [Parameter()][AllowNull()][System.Collections.IDictionary]$SolutionCheckerSettings,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencies,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencyDefaults,
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$BuildExportTuning,
+        [Parameter()][AllowNull()][pscustomobject]$Modules,
         [Parameter()][switch]$SkipDeployWorkflow
     )
+
+    $script:SetupRunnerConfiguration = if ($SetupSettings -and $SetupSettings.Contains('runner')) {
+        Get-SetupRunnerConfiguration -Configuration @{ runner = $SetupSettings.runner }
+    }
+    else {
+        @{}
+    }
 
     Copy-WorkflowTemplatesToRepo `
         -SourceRoot $CopyRoot `
@@ -313,11 +325,16 @@ function Invoke-GitHubSetupArtifactGeneration {
     Update-AlmConfigInRepoClone `
         -Solutions $Solutions `
         -Data $Data `
+        -DataJobSettings $DataJobSettings `
+        -AssetsAndHooks $AssetsAndHooks `
         -BuildValidationEnabled $BuildValidationEnabled `
-        -BuildValidationBaselineRelease $BuildValidationBaselineRelease `
         -RepoRoot $RepoRoot `
         -SetupSettings $SetupSettings `
-        -SolutionCheckerSettings $SolutionCheckerSettings | Out-Null
+        -SolutionCheckerSettings $SolutionCheckerSettings `
+        -RuntimeDependencies $RuntimeDependencies `
+        -RuntimeDependencyDefaults $RuntimeDependencyDefaults `
+        -BuildExportTuning $BuildExportTuning `
+        -Modules $Modules | Out-Null
 
     $buildEnvironmentName = if ($BuildValidationEnabled) { [string]$BuildValidationEnvironmentName } else { '' }
     Update-BuildWorkflowInRepoClone `
@@ -395,14 +412,19 @@ function Publish-GitHubBranchSetupChange {
         [Parameter(Mandatory)][string]$PromotionMode,
         [Parameter()][AllowNull()][array]$Solutions,
         [Parameter()][AllowNull()][array]$Data,
+        [Parameter()][AllowNull()]$DataJobSettings,
+        [Parameter()][AllowNull()][pscustomobject]$AssetsAndHooks,
         [Parameter()][array]$DeploymentEnvironments,
         [Parameter()][array]$DeployWorkflowBranchDefinitions,
         [Parameter()][bool]$BuildValidationEnabled = $false,
         [Parameter()][AllowEmptyString()][string]$BuildValidationEnvironmentName = '',
-        [Parameter()][AllowEmptyString()][string]$BuildValidationBaselineRelease = '',
         [Parameter()][System.Collections.IDictionary]$BuildValidationEnvironments = @{},
         [Parameter()][System.Collections.IDictionary]$SetupSettings,
         [Parameter()][AllowNull()][System.Collections.IDictionary]$SolutionCheckerSettings,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencies,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencyDefaults,
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$BuildExportTuning,
+        [Parameter()][AllowNull()][pscustomobject]$Modules,
         [Parameter()][switch]$SkipDeployWorkflow
     )
 
@@ -506,14 +528,19 @@ function Publish-GitHubBranchSetupChange {
             -PromotionMode $PromotionMode `
             -Solutions $Solutions `
             -Data $Data `
+            -DataJobSettings $DataJobSettings `
+            -AssetsAndHooks $AssetsAndHooks `
             -DeploymentEnvironments $DeploymentEnvironments `
             -DeployWorkflowBranchDefinitions $DeployWorkflowBranchDefinitions `
             -BuildValidationEnabled $BuildValidationEnabled `
             -BuildValidationEnvironmentName $BuildValidationEnvironmentName `
-            -BuildValidationBaselineRelease $BuildValidationBaselineRelease `
             -BuildValidationEnvironments $BuildValidationEnvironments `
             -SetupSettings $SetupSettings `
             -SolutionCheckerSettings $SolutionCheckerSettings `
+            -RuntimeDependencies $RuntimeDependencies `
+            -RuntimeDependencyDefaults $RuntimeDependencyDefaults `
+            -BuildExportTuning $BuildExportTuning `
+            -Modules $Modules `
             -SkipDeployWorkflow:$SkipDeployWorkflow
 
         return Publish-GitHubRepoChange -RepoRoot $RepoRoot -PublishPlan $PublishPlan
@@ -628,7 +655,13 @@ function Get-GitHubSetupArtifactsPreview {
         [Parameter()][System.Collections.IDictionary]$ConfigurationSettings = @{},
         [Parameter()][AllowNull()][object]$SolutionResult,
         [Parameter()][AllowNull()][array]$Data,
-        [Parameter()][AllowNull()][System.Collections.IDictionary]$SolutionCheckerSettings
+        [Parameter()][AllowNull()]$DataJobSettings,
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$SolutionCheckerSettings,
+        [Parameter()][AllowNull()][pscustomobject]$AssetsAndHooks,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencies,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencyDefaults,
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$BuildExportTuning,
+        [Parameter()][AllowNull()][pscustomobject]$Modules
     )
 
     $settings = Get-AlmSetupConfiguration `
@@ -637,7 +670,8 @@ function Get-GitHubSetupArtifactsPreview {
         -Ref $Ref `
         -BranchStates $BranchStates `
         -ProviderOptions $ProviderOptions `
-        -ConfigurationSettings $ConfigurationSettings
+        -ConfigurationSettings $ConfigurationSettings `
+        -ExistingConfiguration (Get-OptionalAlmConfigForSetup -ConfigPath (Join-Path $RepoRoot 'alm-config.psd1'))
     $buildValidationEnvironments = Get-AlmSetupBuildValidationEnvironmentMap -BranchStates $BranchStates
     $deployDefinitions = Get-GitHubSetupDeployWorkflowDefinition `
         -BranchStates $BranchStates `
@@ -665,11 +699,17 @@ function Get-GitHubSetupArtifactsPreview {
             -PromotionMode $PromotionMode `
             -Solutions $solutions `
             -Data $Data `
+            -DataJobSettings $DataJobSettings `
+            -AssetsAndHooks $AssetsAndHooks `
             -DeployWorkflowBranchDefinitions $deployDefinitions `
             -BuildValidationEnabled ($buildValidationEnvironments.Count -gt 0) `
             -BuildValidationEnvironments $buildValidationEnvironments `
             -SetupSettings $settings `
-            -SolutionCheckerSettings $SolutionCheckerSettings
+            -SolutionCheckerSettings $SolutionCheckerSettings `
+            -RuntimeDependencies $RuntimeDependencies `
+            -RuntimeDependencyDefaults $RuntimeDependencyDefaults `
+            -BuildExportTuning $BuildExportTuning `
+            -Modules $Modules
 
         $configPath = Join-Path $previewRoot 'alm-config.psd1'
         if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
@@ -691,7 +731,6 @@ function Get-GitHubSetupArtifactsPreview {
 }
 
 function Invoke-GitHubBranchAwareSetupApply {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'CloneRoot', Justification = 'Captured by the nested branch publication script block.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'CopyRoot', Justification = 'Captured by the nested branch publication script block.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'PromotionMode', Justification = 'Captured by the nested branch publication script block.')]
     [CmdletBinding()]
@@ -707,6 +746,8 @@ function Invoke-GitHubBranchAwareSetupApply {
         [Parameter()][System.Collections.IDictionary]$ProviderOptions = @{},
         [Parameter()][System.Collections.IDictionary]$ConfigurationSettings = @{}
     )
+
+    Assert-SetupGitHubDeploymentStrategy -ProviderOptions $ProviderOptions
 
     $branchStates = @($WizardState.BranchStates)
     $removedBranchNames = @(Get-GitHubSetupRemovedBranchName `
@@ -731,13 +772,53 @@ function Invoke-GitHubBranchAwareSetupApply {
         -Ref $SharedWorkflowReference `
         -BranchStates $branchStates `
         -ProviderOptions $ProviderOptions `
-        -ConfigurationSettings $ConfigurationSettings
+        -ConfigurationSettings $ConfigurationSettings `
+        -ExistingConfiguration (Get-OptionalAlmConfigForSetup -ConfigPath (Join-Path $CloneRoot 'alm-config.psd1'))
     $deployDefinitions = Get-GitHubSetupDeployWorkflowDefinition `
         -BranchStates $branchStates `
         -RemovedBranchNames $removedBranchNames
     $solutions = if ($WizardState.SolutionResult) { @($WizardState.SolutionResult.Solutions) } else { $null }
     $data = if ($WizardState.DataEntriesChanged) { @($WizardState.DataEntries) } else { $null }
+    $dataJobSettings = if ([bool](Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'DataJobSettingsChanged')) {
+        Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'DataJobSettings'
+    }
+    else {
+        $null
+    }
     $solutionCheckerSettings = if ($WizardState.SolutionCheckerSettingsConfigured) { $WizardState.SolutionCheckerSettings } else { $null }
+    $assetsAndHooks = if ($WizardState.AssetsAndHooksChanged) { $WizardState.AssetsAndHooks } else { $null }
+    $runtimeDependencyDefaults = Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'RuntimeDependencyDefaults'
+    $runtimeDependencies = if ([bool](Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'RuntimeDependenciesChanged')) {
+        Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'RuntimeDependencies'
+    }
+    else {
+        $null
+    }
+    # Validate the effective selection even when the user did not edit it: apply must not
+    # publish a hand-edited value that dependent jobs reject.
+    $runtimeDependencyConfiguration = Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'RuntimeDependencies'
+    if ($null -ne $runtimeDependencyConfiguration) {
+        [void](Assert-SetupRuntimeDependencyConfiguration -Configuration $runtimeDependencyConfiguration -Defaults $runtimeDependencyDefaults)
+    }
+    $moduleConfiguration = Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'Modules'
+    if ($null -ne $moduleConfiguration) {
+        $moduleIssues = @(Get-SetupModuleConfigurationIssue -Configuration $moduleConfiguration | Where-Object Severity -eq 'Error')
+        if ($moduleIssues.Count -gt 0) {
+            throw "Module configuration is invalid: $($moduleIssues[0].Message)"
+        }
+    }
+    $buildExportTuning = if ($WizardState.BuildExportTuningChanged) { $WizardState.BuildExportTuning } else { $null }
+    # Validate the effective selection even when the user did not edit it: apply must not
+    # publish a hand-edited value that BUILD, EXPORT or DEPLOY rejects.
+    if ($null -ne $WizardState.BuildExportTuning) {
+        [void](Test-SetupBuildExportTuningSettings -Settings $WizardState.BuildExportTuning)
+    }
+    if ($null -ne $assetsAndHooks) {
+        $assetAndHookErrors = @(Get-SetupDeploymentAssetAndHookIssue -RepositoryRoot $CloneRoot -Configuration $assetsAndHooks -DataPath @($WizardState.DataEntries | ForEach-Object { Get-SetupDataEntryPath -Entry $_ }) | Where-Object { $_.Severity -eq 'Error' })
+        if ($assetAndHookErrors.Count -gt 0) {
+            throw "Assets and hooks have $($assetAndHookErrors.Count) error(s); fix them before applying: $($assetAndHookErrors[0].Message)"
+        }
+    }
     $publishResults = @()
     $publishPlan = Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'PublishPlan'
     if ($null -eq $publishPlan) {
@@ -765,13 +846,19 @@ function Invoke-GitHubBranchAwareSetupApply {
                 -PromotionMode $PromotionMode `
                 -Solutions $solutions `
                 -Data $data `
+                -DataJobSettings $dataJobSettings `
+                -AssetsAndHooks $assetsAndHooks `
                 -DeploymentEnvironments @() `
                 -DeployWorkflowBranchDefinitions $deployDefinitions `
                 -BuildValidationEnabled $buildValidationEnabled `
                 -BuildValidationEnvironmentName $buildValidationEnvironmentName `
                 -BuildValidationEnvironments $buildValidationEnvironments `
                 -SetupSettings $setupSettings `
-                -SolutionCheckerSettings $solutionCheckerSettings
+                -SolutionCheckerSettings $solutionCheckerSettings `
+                -RuntimeDependencies $runtimeDependencies `
+                -RuntimeDependencyDefaults $runtimeDependencyDefaults `
+                -BuildExportTuning $buildExportTuning `
+                -Modules $(if ($WizardState.ModulesChanged) { $moduleConfiguration } else { $null })
         }
 
     $publishResults += [pscustomobject]@{

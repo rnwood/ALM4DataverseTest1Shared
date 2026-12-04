@@ -68,6 +68,7 @@ function Select-BuildValidationBaselineEnvironment {
         }
     }
 
+    $fixedIdentifierLabel = 'Enter a fixed BUILD run ID, build number, or release tag...'
     $entries = @()
     if ($null -ne $CurrentBaselineRelease) {
         $currentEntry = $environmentEntries | Where-Object { $_.ShortName -ieq $currentBaselineShortName } | Select-Object -First 1
@@ -81,6 +82,13 @@ function Select-BuildValidationBaselineEnvironment {
             $entries += [pscustomobject]@{
                 Label = 'No baseline release (current)'
                 Value = ''
+            }
+        }
+        else {
+            # A literal build identifier is a supported baseline that has no environment row.
+            $entries += [pscustomobject]@{
+                Label = "Fixed baseline '$CurrentBaselineRelease' (current)"
+                Value = [string]$CurrentBaselineRelease
             }
         }
     }
@@ -102,12 +110,49 @@ function Select-BuildValidationBaselineEnvironment {
         }
     }
 
-    $selectedIndex = Select-FromMenu -Title 'Select the separate deployment environment whose latest successful deployment should be used as the BUILD validation baseline' -Items @($entries.Label)
+    $entries += [pscustomobject]@{
+        Label      = $fixedIdentifierLabel
+        Value      = $null
+        IsFixedNew = $true
+    }
+
+    $selectedIndex = Select-FromMenu `
+        -Title 'Select the BUILD validation baseline' `
+        -Items @($entries.Label) `
+        -PromptGuidanceLines @(
+            'A baseline deploys a previous successful BUILD before the candidate package.'
+            'Choose a deployment environment to resolve its most recent successful deployment.'
+            'Use a fixed BUILD run ID, build number, or release tag when a specific release must be the baseline.'
+            'The baseline environment is separate from the BUILD validation target.'
+        ) `
+        -PromptGuidanceDocRelativePath 'docs/config/alm-config.md' `
+        -PromptGuidanceRef (Get-Variable -Name 'ALM4DataverseRef' -Scope Script -ValueOnly -ErrorAction SilentlyContinue)
     if ($null -eq $selectedIndex) {
         Request-SetupWizardBack
     }
 
-    return [string]$entries[$selectedIndex].Value
+    $selectedEntry = $entries[$selectedIndex]
+    if ($selectedEntry.PSObject.Properties.Name -contains 'IsFixedNew') {
+        $currentText = if (-not [string]::IsNullOrWhiteSpace([string]$CurrentBaselineRelease) -and
+            -not ([string]$CurrentBaselineRelease).TrimStart().StartsWith('@')) { [string]$CurrentBaselineRelease } else { '' }
+        $fixedValue = Read-TextWithDefault `
+            -Prompt 'Fixed baseline BUILD run ID, build number, or release tag' `
+            -DefaultValue $currentText `
+            -AllowEmpty `
+            -PromptGuidanceLines @(
+                'Azure DevOps accepts a numeric BUILD run ID or exact build number.'
+                'GitHub accepts a BUILD run ID or the corresponding GitHub Release tag.'
+                'Leave empty for no baseline release.'
+            ) `
+            -PromptGuidanceDocRelativePath 'docs/config/alm-config.md' `
+            -PromptGuidanceRef (Get-Variable -Name 'ALM4DataverseRef' -Scope Script -ValueOnly -ErrorAction SilentlyContinue)
+        if ($null -eq $fixedValue) {
+            Request-SetupWizardBack
+        }
+        return $fixedValue.Trim()
+    }
+
+    return [string]$selectedEntry.Value
 }
 
 function Select-ConfiguredDeploymentEnvironment {
@@ -741,6 +786,7 @@ function Invoke-SetupEnvironmentConfigurationWizard {
     $requestSetupWizardBackCommand = Get-SetupCommandBinding -Name Request-SetupWizardBack
     $requestSetupWizardCancelCommand = Get-SetupCommandBinding -Name Request-SetupWizardCancel
     $selectFromMenuCommand = Get-SetupCommandBinding -Name Select-FromMenu
+    $confirmIdentityReuseCommand = Get-SetupCommandBinding -Name Confirm-EnvironmentIdentityReuse
 
     $normalizeEnvironmentUrlScriptBlock = (Get-Command ConvertTo-NormalizedEnvironmentUrl -CommandType Function -ErrorAction Stop).ScriptBlock
     $credentialSummaryScriptBlock = (Get-Command Get-CredentialSummaryText -CommandType Function -ErrorAction Stop).ScriptBlock
@@ -874,11 +920,15 @@ function Invoke-SetupEnvironmentConfigurationWizard {
             return $summary
         }.GetNewClosure()
         Action = {
-            $selectedCredentials = & $SelectCredentialsAction $environmentState
-            if ($null -eq $selectedCredentials) {
-                & $requestSetupWizardBackCommand
+            while ($true) {
+                $selectedCredentials = & $SelectCredentialsAction $environmentState
+                if ($null -eq $selectedCredentials) {
+                    & $requestSetupWizardBackCommand
+                }
+                $environmentState.Credentials = $selectedCredentials
+                # Warn at once when another environment already uses this service principal.
+                if (& $confirmIdentityReuseCommand -EnvironmentState $environmentState) { break }
             }
-            $environmentState.Credentials = $selectedCredentials
         }.GetNewClosure()
     })
     $steps.Add([pscustomobject]@{
@@ -891,11 +941,15 @@ function Invoke-SetupEnvironmentConfigurationWizard {
             return $environmentState.ServiceAccountUPN
         }.GetNewClosure()
         Action = {
-            $selectedServiceAccount = [string](& $SelectServiceAccountAction $environmentState)
-            if ([string]::IsNullOrWhiteSpace($selectedServiceAccount)) {
-                & $requestSetupWizardBackCommand
+            while ($true) {
+                $selectedServiceAccount = [string](& $SelectServiceAccountAction $environmentState)
+                if ([string]::IsNullOrWhiteSpace($selectedServiceAccount)) {
+                    & $requestSetupWizardBackCommand
+                }
+                $environmentState.ServiceAccountUPN = $selectedServiceAccount.Trim()
+                # Warn at once when another environment already uses this service account.
+                if (& $confirmIdentityReuseCommand -EnvironmentState $environmentState) { break }
             }
-            $environmentState.ServiceAccountUPN = $selectedServiceAccount.Trim()
         }.GetNewClosure()
     })
 

@@ -16,21 +16,26 @@
     or provisioning GitHub environments, secrets or other provider resources.
     Individual helpers support ShouldProcess, but the full wizard is not a dry run
     and changes across services are not rolled back together.
-    Interactive setup opens the guided wizard in a local browser window. Console
-    forces the console menu, and environments that cannot show the browser page fall
-    back to it automatically. Azure Cloud Shell keeps the wizard and prints the port
-    to expose with the Cloud Shell Web preview menu; development containers forward the
-    setup port and print the address to open.
+    Interactive setup opens the guided wizard in a local browser window unless
+    NoBrowser is specified. Console forces the console menu, and environments that
+    cannot show the browser page fall back to it automatically. Azure Cloud Shell
+    keeps the wizard and prints the port to expose with the Cloud Shell Web preview
+    menu; development containers forward the setup port and print the address to open.
 .PARAMETER TenantId
     Azure tenant identifier for provider setup. Ignored when ApplyConfig is specified.
 .PARAMETER UseDeviceAuthentication
-    Legacy invocation-compatible switch; current authentication does not consume it.
+    Selects device-code sign-in instead of opening a separate sign-in browser when
+    setup needs an interactive sign-in. By default, setup uses browser sign-in when
+    available and device code on hosts without a usable browser.
 .PARAMETER ALM4DataverseRef
     Upstream template ref. Releases inject a default; repository development resolves
     the current branch/commit after Git is available, with stable as a fallback.
 .PARAMETER Console
     Forces the console menu instead of the browser setup, for example when the browser
     page cannot be reached or the terminal is preferred.
+.PARAMETER NoBrowser
+    Starts browser setup without launching a browser, for example when controlling the
+    local setup page through automation.
 .PARAMETER Web
     Deprecated. Setup opens the browser setup by default, so this switch changes
     nothing; use Console to force the console menu.
@@ -55,7 +60,6 @@
     Development loads helper fragments from setup/. Release preparation embeds those
     fragments so the downloaded installer can run without a repository checkout.
 #>
-[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'UseDeviceAuthentication', Justification = 'Legacy installer switch retained for invocation compatibility; current authentication does not consume it.')]
 [CmdletBinding()]
 param(
     [Parameter()]
@@ -74,6 +78,9 @@ param(
     [switch]$Console,
 
     [Parameter()]
+    [switch]$NoBrowser,
+
+    [Parameter()]
     [switch]$Web,
 
     [Parameter()]
@@ -85,6 +92,8 @@ param(
     [Parameter()]
     [string]$RepositoryFullName
 )
+
+$script:SetupUseDeviceAuthentication = [bool]$UseDeviceAuthentication
 
 $resolveDevRefAfterGitIsAvailable = $false
 
@@ -165,6 +174,7 @@ if ($webMode) {
             -Title 'GitHub Actions setup' `
             -Reference $ALM4DataverseRef `
             -DefaultHelpDocRelativePath $script:SetupDefaultHelpDocRelativePath `
+            -NoBrowser:$NoBrowser `
             -BrowserAccess $interfaceSelection.BrowserAccess | Out-Null
     }
     catch {
@@ -552,6 +562,7 @@ $isNewRepository = [bool]$script:githubRepositoryContext.IsNewRepository
 $existingConfiguration = Get-OptionalObjectPropertyValue -InputObject $existingSetupState -PropertyName 'ExistingConfiguration'
 if ($ApplyConfig) {
     [void](Assert-AlmSetupConfigurationForApply -Configuration $existingConfiguration -Provider GitHub)
+    Show-SetupConfigurationOwnershipForPath -ConfigPath (Join-Path $cloneRoot 'alm-config.psd1') -Heading 'Configuration ownership'
 }
 
 # ---------------------------------------------------------------------
@@ -784,6 +795,12 @@ $initialSetupSteps += [pscustomobject]@{
             Request-SetupWizardBack
         }
 
+        if ($updateKind -eq 'Seed') {
+            $script:sharedWorkflowRepositoryState.UpdateStrategy = 'Seed'
+            Write-Host "The empty shared workflow repository will be seeded from '$ALM4DataverseRef' when you apply changes." -ForegroundColor Yellow
+            return
+        }
+
         if (-not [bool]$script:sharedWorkflowRepositoryState.PendingUpdate) {
             $script:sharedWorkflowRepositoryState.UpdateStrategy = 'None'
             Write-Host "Shared workflow repository: $($script:sharedWorkflowRepositoryState.UpdateStatus)" -ForegroundColor Green
@@ -849,7 +866,6 @@ $initialSetupSteps += [pscustomobject]@{
 
 $existingConfiguration = Get-OptionalObjectPropertyValue -InputObject $existingSetupState -PropertyName 'ExistingConfiguration'
 $enableEnvironmentApprovals = $false
-$environmentApprovalReviewerIds = @()
 if ($ApplyConfig) {
     $useGitHubEnvironments = if ($existingConfiguration.Contains('GitHubUseEnvironments')) {
         if ($existingConfiguration.GitHubUseEnvironments -isnot [bool]) {
@@ -910,9 +926,6 @@ else {
         if ($environmentCapabilities.ApprovalsAvailable) {
             $enableEnvironmentApprovals = $true
             $deploymentPromotionMode = 'environment-approval'
-            if ($script:ghUserId) {
-                $environmentApprovalReviewerIds = @($script:ghUserId)
-            }
         }
 
         Write-Host 'Existing repository configuration already uses GitHub environments, so setup will preserve that as the baseline.' -ForegroundColor Green
@@ -933,9 +946,6 @@ else {
         if ($environmentCapabilities.ApprovalsAvailable) {
             $enableEnvironmentApprovals = $true
             $deploymentPromotionMode = 'environment-approval'
-            if ($script:ghUserId) {
-                $environmentApprovalReviewerIds = @($script:ghUserId)
-            }
 
             Write-Host "GitHub environments and required reviewers are available. Setup will configure environment credentials and approval gates." -ForegroundColor Green
         }
@@ -982,9 +992,6 @@ else {
             if ($enableEnvironmentApprovals -and (-not $useGitHubEnvironments -or -not $environmentCapabilities.ApprovalsAvailable)) {
                 throw 'alm-config.psd1 selects environment-approval promotion, but GitHub environments with required reviewers are unavailable.'
             }
-            if ($enableEnvironmentApprovals -and $script:ghUserId) {
-                $environmentApprovalReviewerIds = @($script:ghUserId)
-            }
         }
 
         if ($existingConfiguration.Contains('GitHubUseImmutableWifSubject')) {
@@ -1001,6 +1008,35 @@ $providerOptions = [ordered]@{
     GitHubDeploymentPromotionMode       = [string]$deploymentPromotionMode
     GitHubUseRepositoryVariablePrefix   = [bool]$useRepositoryVariablePrefix
     GitHubUseImmutableWifSubject        = [bool]$useImmutableWifSubject
+    runner                              = Get-SetupRunnerConfiguration -Configuration $existingConfiguration
+}
+
+$approvalsAvailable = if ($ApplyConfig) {
+    $false
+}
+else {
+    [bool](Get-OptionalObjectPropertyValue -InputObject $environmentCapabilities -PropertyName 'ApprovalsAvailable')
+}
+$branchCredentialsConfigured = @(
+    $existingSetupState.BranchStates | Where-Object {
+        (Get-OptionalObjectPropertyValue -InputObject $_ -PropertyName 'DevEnvironmentConfiguration') -or
+        @($_.DeploymentEnvironments).Count -gt 0
+    }
+).Count -gt 0
+$initialSetupSteps += [pscustomobject]@{
+    Name = 'Configure GitHub deployment strategy'
+    HelpDocRelativePath = 'docs/config/github-secrets.md'
+    Summary = { Get-SetupGitHubDeploymentStrategySummary -ProviderOptions $providerOptions }
+    Action = {
+        [void](Invoke-SetupGitHubDeploymentStrategyEditor `
+            -ProviderOptions $providerOptions `
+            -ApprovalsAvailable $approvalsAvailable `
+            -ApplyConfig:$ApplyConfig `
+            -BranchCredentialsConfigured $branchCredentialsConfigured `
+            -RepositoryDisplayName $repoFullName)
+    }
+    IsComplete = $true
+    IsLocked = [bool]$ApplyConfig
 }
 
 Write-Host "DEPLOY workflow promotion mode: $deploymentPromotionMode" -ForegroundColor DarkGray
@@ -1018,10 +1054,14 @@ if (-not $ApplyConfig) {
             -RepoFullName $repoFullName `
             -RepoOwnerId $repoOwnerId `
             -RepoId $repoId `
-            -UseGitHubEnvironments $useGitHubEnvironments `
-            -UseRepositoryVariablePrefix $useRepositoryVariablePrefix `
-            -EnableEnvironmentApprovals $enableEnvironmentApprovals `
-            -RequiredReviewerIds $environmentApprovalReviewerIds
+            -UseGitHubEnvironments ([bool]$providerOptions['GitHubUseEnvironments']) `
+            -UseRepositoryVariablePrefix ([bool]$providerOptions['GitHubUseRepositoryVariablePrefix']) `
+            -EnableEnvironmentApprovals ([string]$providerOptions['GitHubDeploymentPromotionMode'] -eq 'environment-approval') `
+            -RequiredReviewerIds @(
+                if ([string]$providerOptions['GitHubDeploymentPromotionMode'] -eq 'environment-approval' -and $script:ghUserId) {
+                    $script:ghUserId
+                }
+            )
     }
 }
 
@@ -1057,8 +1097,6 @@ try {
         -SharedWorkflowRepositoryState $script:sharedWorkflowRepositoryState `
         -UpstreamGitSource $upstreamGitSource `
         -ALM4DataverseRef $ALM4DataverseRef `
-        -UseGitHubEnvironments $useGitHubEnvironments `
-        -DeploymentPromotionMode $deploymentPromotionMode `
         -ProviderOptions $providerOptions `
         -PrerequisiteSteps $initialSetupSteps `
         -PostApplyAction $postApplyAction `
@@ -1068,9 +1106,9 @@ try {
         -PreviewOnly:$PreviewOnly `
         -SkipChangeReview:$headlessMode `
         -Commit:$Commit `
-        -UseRepositoryVariablePrefix $useRepositoryVariablePrefix `
-        -EnableEnvironmentApprovals $enableEnvironmentApprovals `
-        -RequiredReviewerIds $environmentApprovalReviewerIds
+        -RequiredReviewerIds @(
+            if ($script:ghUserId) { $script:ghUserId }
+        )
 }
 catch {
     if (
@@ -1130,8 +1168,8 @@ Show-SetupCompletionScreen `
         'Configured branches'     = [string]$branchStates.Count
         'Solution source branch'  = $(if ([string]::IsNullOrWhiteSpace($solutionSourceBranch)) { '<none>' } else { $solutionSourceBranch })
         'Repository publish'      = (Get-GitHubPublishSummaryText -PublishResults $repoPublishResults)
-        'Promotion mode'          = $deploymentPromotionMode
-        'Credential storage'      = $(if ($useGitHubEnvironments) { 'GitHub environments' } elseif ($useRepositoryVariablePrefix) { 'Environment-prefixed repository variables + environment secrets' } else { 'Unprefixed repository variables + environment secrets' })
+        'Promotion mode'          = [string]$providerOptions['GitHubDeploymentPromotionMode']
+        'Credential storage'      = $(if ([bool]$providerOptions['GitHubUseEnvironments']) { 'GitHub environments' } elseif ([bool]$providerOptions['GitHubUseRepositoryVariablePrefix']) { 'Environment-prefixed repository variables + environment secrets' } else { 'Unprefixed repository variables + environment secrets' })
         'BUILD validation'        = $(if ($buildValidationEnabled) { 'Enabled' } else { 'Disabled' })
         'BUILD validation environments' = $(if ($enabledBuildBranchStates.Count -gt 0) { @($enabledBuildBranchStates | ForEach-Object { "$($_.BranchName): $($_.BuildValidationEnvironmentName)" }) -join '; ' } else { '<none>' })
         'Configured environments' = [string]$allConfiguredEnvironments.Count

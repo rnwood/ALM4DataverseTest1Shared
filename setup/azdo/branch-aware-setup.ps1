@@ -29,8 +29,6 @@ function Invoke-AzDoBranchAwareSetup {
     #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'allMappings', Justification = 'Required first positional argument in the nested branch-editor callback contracts.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'environmentNameToEdit', Justification = 'Focused editor target retained in the nested branch-editor callback contracts.')]
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'SelectedProject', Justification = 'Captured by the nested wizard actions.')]
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'OrganizationName', Justification = 'Captured by the nested wizard actions.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'TenantId', Justification = 'Captured by the nested wizard actions.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'SkipChangeReview', Justification = 'Captured by the nested change-review action.')]
     [CmdletBinding()]
@@ -86,6 +84,16 @@ function Invoke-AzDoBranchAwareSetup {
     }
 
     $initialBranchMappings = @(Get-AzDoInitialBranchMapping -ExistingSetupState $existingSetupState -DefaultBranch $DefaultBranch -NewRepository:$IsNewRepository)
+    # Offline apply-config runs skip provider reads, so the requirement stays unknown there.
+    $repositoryHasCommittedHead = Get-OptionalObjectPropertyValue -InputObject $existingSetupState -PropertyName 'RepositoryHasCommittedHead'
+    $pullRequestsRequired = if ($ApplyConfig -or ($null -ne $repositoryHasCommittedHead -and -not [bool]$repositoryHasCommittedHead)) { $null } else {
+        Test-AzDoBranchRequiresPullRequest `
+            -OrganizationName $OrganizationName `
+            -ProjectName ([string]$SelectedProject.Name) `
+            -RepositoryId ([string](Get-OptionalObjectPropertyValue -InputObject $MainRepo -PropertyName 'Id')) `
+            -Branch $DefaultBranch `
+            -AccessToken $AccessToken
+    }
     $branchStates = @()
     foreach ($selectedBranchMapping in $initialBranchMappings) {
         $branchName = [string]$selectedBranchMapping.BranchName
@@ -116,6 +124,8 @@ function Invoke-AzDoBranchAwareSetup {
     }
 
     $wizardState = [pscustomobject]@{
+        RepositoryRoot       = $MainRepoWorkingRoot
+        RepositoryBranch     = [string]$DefaultBranch
         BranchStates         = @($branchStates)
         SolutionData         = $null
         LegacyConfigurationConversion = (Get-OptionalObjectPropertyValue -InputObject $existingSetupState -PropertyName 'LegacyConfigurationConversion')
@@ -125,7 +135,19 @@ function Invoke-AzDoBranchAwareSetup {
         BuildValidationEnvironmentConfiguration = (Get-OptionalObjectPropertyValue -InputObject $existingSetupState -PropertyName 'ExistingBuildValidationEnvironment')
         DataEntries = @(Get-SetupDataEntriesFromConfig -ConfigPath (Join-Path $MainRepoWorkingRoot 'alm-config.psd1'))
         DataEntriesChanged = $false
+        DataJobSettings = Get-SetupDataJobSettingsFromConfig -ConfigPath (Join-Path $MainRepoWorkingRoot 'alm-config.psd1')
+        DataJobSettingsChanged = $false
+        AssetsAndHooks = Get-SetupDeploymentAssetAndHookConfiguration -Config (Get-AlmConfigForSetup -ConfigPath (Join-Path $MainRepoWorkingRoot 'alm-config.psd1'))
+        AssetsAndHooksChanged = $false
+        BuildExportTuning = Get-SetupBuildExportTuningSettings -Config (Get-AlmConfigForSetup -ConfigPath (Join-Path $MainRepoWorkingRoot 'alm-config.psd1'))
+        BuildExportTuningChanged = $false
+        RunnerConfiguration = if ($ProviderOptions -and $ProviderOptions.Contains('runner')) { $ProviderOptions['runner'] } else { [ordered]@{} }
         ConfigurationSettings = Get-SetupConfigurationSettingMaps -Configuration (Get-AlmConfigForSetup -ConfigPath (Join-Path $MainRepoWorkingRoot 'alm-config.psd1'))
+        RuntimeDependencies = Get-SetupRuntimeDependencyConfiguration -Config (Get-AlmConfigForSetup -ConfigPath (Join-Path $MainRepoWorkingRoot 'alm-config.psd1'))
+        RuntimeDependencyDefaults = Get-SetupRuntimeDependencyDefaults
+        RuntimeDependenciesChanged = $false
+        Modules = Get-SetupModuleConfiguration -Config (Get-AlmConfigForSetup -ConfigPath (Join-Path $MainRepoWorkingRoot 'alm-config.psd1'))
+        ModulesChanged = $false
         # Checker rows are explicit global overrides read from the same config as the
         # other editors. The configured flag keeps the BUILD-validation default in
         # charge of solutionCheck.enabled until the user deliberately reviews it.
@@ -137,6 +159,31 @@ function Invoke-AzDoBranchAwareSetup {
     }
 
     $ProviderOptions['azDOUseAlm4DataverseExtension'] = $UseAlm4DataverseExtension
+    $runtimeDependencySteps = @(
+        foreach ($dependencyItem in @(
+                [pscustomobject]@{ Name = 'PAC CLI version'; Item = 'PacCliVersion' }
+                [pscustomobject]@{ Name = 'Node.js version'; Item = 'NodeVersion' }
+                [pscustomobject]@{ Name = 'Azure CLI version'; Item = 'AzureCliVersion' }
+                [pscustomobject]@{ Name = 'Bicep CLI version'; Item = 'BicepCliVersion' }
+                [pscustomobject]@{ Name = 'Terraform CLI version'; Item = 'TerraformCliVersion' }
+                [pscustomobject]@{ Name = 'PowerShell module dependencies'; Item = 'ScriptDependencies' }
+                [pscustomobject]@{ Name = 'NuGet dependencies'; Item = 'NuGetDependencies' }
+            )) {
+            New-SetupRuntimeDependencyWizardStep `
+                -Item $dependencyItem.Item `
+                -Name $dependencyItem.Name `
+                -WizardState $wizardState `
+                -HelpRef $ALM4DataverseRef
+        }
+    )
+
+    $buildExportTuningSteps = @(
+        New-SetupBuildExportTuningWizardStep -Scope Version -Name 'Version base and branch overrides' -WizardState $wizardState -HelpRef $ALM4DataverseRef
+        New-SetupBuildExportTuningWizardStep -Scope Export -Name 'Export concurrency' -WizardState $wizardState -HelpRef $ALM4DataverseRef
+        New-SetupBuildExportTuningWizardStep -Scope Build -Name 'Build concurrency and version collision guard' -WizardState $wizardState -HelpRef $ALM4DataverseRef
+        New-SetupBuildExportTuningWizardStep -Scope Import -Name 'Import timeout' -WizardState $wizardState -HelpRef $ALM4DataverseRef
+    )
+    $moduleStep = New-SetupModuleWizardStep -WizardState $wizardState -HelpRef $ALM4DataverseRef
 
     # Existing repositories do not need to visit this step when the saved mappings
     # already contain every value it would prompt for; new repositories start empty.
@@ -149,11 +196,22 @@ function Invoke-AzDoBranchAwareSetup {
 
     $branchSetupSteps = @(
         [pscustomobject]@{
-            Name = 'Configure branches, dev and deployment envs'
+            Name = 'Choose branches and environments'
+            Help = Get-SetupStepHelpText -Name 'Choose branches and environments'
             HelpDocRelativePath = 'docs/setup/automated-setup.md'
             IsComplete = $branchStepIsComplete
             SubItems = {
                 Get-SetupBranchMenuItem -BranchStates @($wizardState.BranchStates)
+            }
+            Warning = {
+                # Also registers the environment list the per-environment wizard compares against.
+                $branchWizardState = $wizardState
+                $getBranchStateEnvironmentConfigurationCommand = Get-SetupCommandBinding -Name Get-SetupBranchStateEnvironmentConfiguration
+                Set-SetupEnvironmentPeerProvider -Provider { & $getBranchStateEnvironmentConfigurationCommand -BranchStates @($branchWizardState.BranchStates) }.GetNewClosure()
+                @(
+                    @(Get-EnvironmentIdentityReuseWarning -EnvironmentConfigurations (Get-SetupBranchStateEnvironmentConfiguration -BranchStates @($wizardState.BranchStates)))
+                    @(Get-BranchStrategyWarning -BranchStates @($wizardState.BranchStates) -DefaultBranch $DefaultBranch -PullRequestsRequired $pullRequestsRequired)
+                ) -join ' '
             }
             Action = {
                 param($menuTarget)
@@ -184,6 +242,8 @@ function Invoke-AzDoBranchAwareSetup {
                     -Ref $ALM4DataverseRef `
                     -InitialEditTarget $initialEditTarget `
                     -IsNewRepository:$IsNewRepository `
+                    -PullRequestsRequired $pullRequestsRequired `
+                    -DefaultBranch $DefaultBranch `
                     -EditDevEnvironmentScriptBlock {
                         param($allMappings, $mappingToEdit, $environmentNameToEdit)
 
@@ -493,6 +553,7 @@ function Invoke-AzDoBranchAwareSetup {
         },
         [pscustomobject]@{
             Name = 'Configure solutions'
+            Help = Get-SetupStepHelpText -Name 'Configure solutions'
             HelpDocRelativePath = 'docs/config/alm-config.md'
             IsOptional = $true
             InputSignature = {
@@ -596,6 +657,7 @@ function Invoke-AzDoBranchAwareSetup {
         },
         [pscustomobject]@{
             Name = 'Configure Solution Checker'
+            Help = Get-SetupStepHelpText -Name 'Configure Solution Checker'
             HelpDocRelativePath = 'docs/config/alm-config.md'
             IsOptional = $true
             InputSignature = { Get-SolutionCheckerSettingsSummary -Settings $wizardState.SolutionCheckerSettings }
@@ -610,7 +672,8 @@ function Invoke-AzDoBranchAwareSetup {
             }
         },
         [pscustomobject]@{
-            Name = 'Configure organization and Power Platform settings'
+            Name = 'Configure environment settings'
+            Help = Get-SetupStepHelpText -Name 'Configure environment settings'
             HelpDocRelativePath = 'docs/setup/configuration-settings.md'
             IsOptional = $true
             InputSignature = { Get-SetupConfigurationSettingsSummary -Settings $wizardState.ConfigurationSettings }
@@ -632,6 +695,7 @@ function Invoke-AzDoBranchAwareSetup {
         },
         [pscustomobject]@{
             Name = 'Configure plug-ins, Code Apps and web resources'
+            Help = Get-SetupStepHelpText -Name 'Configure plug-ins, Code Apps and web resources'
             HelpDocRelativePath = 'docs/config/alm-config.md'
             IsOptional = $true
             InputSignature = {
@@ -706,16 +770,24 @@ function Invoke-AzDoBranchAwareSetup {
         },
         [pscustomobject]@{
             Name = 'Configure data'
+            Help = Get-SetupStepHelpText -Name 'Configure data'
             HelpDocRelativePath = 'docs/usage/versioning-configuration-data.md'
             IsOptional = $true
             InputSignature = {
-                @($wizardState.DataEntries | ForEach-Object { Get-SetupDataEntryLabel -Entry $_ }) -join ';'
+                @(
+                    @($wizardState.DataEntries | ForEach-Object { Get-SetupDataEntryLabel -Entry $_ }) -join ';'
+                    Get-SetupDataJobSettingsSummary -Settings $wizardState.DataJobSettings
+                ) -join ';'
             }
             Summary = {
-                Get-SetupDataConfigSummary -Entries @($wizardState.DataEntries)
+                Get-SetupDataConfigSummary `
+                    -Entries @($wizardState.DataEntries) `
+                    -JobSettings $wizardState.DataJobSettings
             }
             SubItems = {
-                Get-SetupDataMenuItems -Entries @($wizardState.DataEntries)
+                Get-SetupDataMenuItems `
+                    -Entries @($wizardState.DataEntries) `
+                    -JobSettings $wizardState.DataJobSettings
             }
             Action = {
                 param($menuTarget)
@@ -752,6 +824,7 @@ function Invoke-AzDoBranchAwareSetup {
                 }
                 $dataResult = Invoke-SetupDataConfigurationEditor `
                     -Entries @($wizardState.DataEntries) `
+                    -JobSettings $wizardState.DataJobSettings `
                     -AvailableTables $availableTables `
                     -ValidateFetchXml $validateFetchXml `
                     -HelpDocRelativePath 'docs/usage/versioning-configuration-data.md' `
@@ -762,13 +835,155 @@ function Invoke-AzDoBranchAwareSetup {
                     return
                 }
                 $wizardState.DataEntries = @($dataResult.Entries)
-                $wizardState.DataEntriesChanged = [bool]$wizardState.DataEntriesChanged -or [bool]$dataResult.Changed
+                $wizardState.DataEntriesChanged = [bool]$wizardState.DataEntriesChanged -or [bool]$dataResult.EntriesChanged
+                $wizardState.DataJobSettings = $dataResult.JobSettings
+                $wizardState.DataJobSettingsChanged = [bool]$wizardState.DataJobSettingsChanged -or [bool]$dataResult.JobSettingsChanged
+            }
+        },
+        [pscustomobject]@{
+            Name = 'Configure assets and hooks'
+            Help = Get-SetupStepHelpText -Name 'Configure assets and hooks'
+            HelpDocRelativePath = 'docs/setup/assets-and-hooks.md'
+            IsOptional = $true
+            InputSignature = {
+                $configuration = $wizardState.AssetsAndHooks
+                @(
+                    @($configuration.Assets) -join ','
+                    @($configuration.Hooks.Keys | Sort-Object | ForEach-Object { "$_=$(@($configuration.Hooks[$_]) -join ',')" })
+                ) -join ';'
+            }
+            Summary = {
+                Get-SetupDeploymentAssetAndHookSummary -Configuration $wizardState.AssetsAndHooks
+            }
+            Warning = {
+                $dataPaths = @($wizardState.DataEntries | Where-Object { $null -ne $_ } | ForEach-Object { Get-SetupDataEntryPath -Entry $_ })
+                Get-SetupDeploymentAssetAndHookWarning `
+                    -Configuration $wizardState.AssetsAndHooks `
+                    -RepositoryRoot $MainRepoWorkingRoot `
+                    -DataPath $dataPaths
+            }
+            SubItems = {
+                Get-SetupDeploymentAssetAndHookMenuItems -Configuration $wizardState.AssetsAndHooks
+            }
+            Action = {
+                param($menuTarget)
+                $dataPaths = @($wizardState.DataEntries | Where-Object { $null -ne $_ } | ForEach-Object { Get-SetupDataEntryPath -Entry $_ })
+                $editResult = Invoke-SetupDeploymentAssetAndHookEditor `
+                    -RepositoryRoot $MainRepoWorkingRoot `
+                    -Configuration $wizardState.AssetsAndHooks `
+                    -DataPath $dataPaths `
+                    -RepositoryBranch $DefaultBranch `
+                    -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+                    -HelpRef $ALM4DataverseRef `
+                    -InitialEditTarget $menuTarget
+                if ($null -eq $editResult) {
+                    & $requestSetupWizardBackCommand
+                    return
+                }
+                $wizardState.AssetsAndHooks = $editResult.Configuration
+                $wizardState.AssetsAndHooksChanged = [bool]$wizardState.AssetsAndHooksChanged -or [bool]$editResult.Changed
+                $assetAndHookErrors = @($editResult.Issues | Where-Object { $_.Severity -eq 'Error' })
+                if ($assetAndHookErrors.Count -gt 0) {
+                    Write-Host "Fix $($assetAndHookErrors.Count) asset or hook error(s) before applying changes." -ForegroundColor Yellow
+                }
+            }
+        },
+        [pscustomobject]@{
+            Name = 'Advanced'
+            Help = Get-SetupStepHelpText -Name 'Advanced'
+            HelpDocRelativePath = 'docs/setup/automated-setup.md'
+            IsOptional = $true
+            Summary = {
+                'Configuration ownership; runtime dependencies; build, export and deployment tuning; Bicep/Terraform modules'
+            }
+            Warning = {
+                $warnings = @(
+                    Get-SetupRuntimeDependencyWarning `
+                        -Configuration $wizardState.RuntimeDependencies `
+                        -Defaults $wizardState.RuntimeDependencyDefaults
+                    Get-SetupBuildExportTuningWarning -Settings $wizardState.BuildExportTuning
+                    Get-SetupConfigurationOwnershipWarning -Configuration (Get-AlmConfigForSetup -ConfigPath (Join-Path $MainRepoWorkingRoot 'alm-config.psd1'))
+                ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+                $warnings -join ' '
+            }
+            Action = {
+                $ownershipStep = [pscustomobject]@{
+                    Name = 'Configuration ownership'
+                    IsComplete = $true
+                    IsOptional = $true
+                    Summary = {
+                        Get-SetupConfigurationOwnershipSummary -Ownership @(
+                            Get-SetupConfigurationOwnership -Configuration (Get-AlmConfigForSetup -ConfigPath (Join-Path $MainRepoWorkingRoot 'alm-config.psd1'))
+                        )
+                    }
+                    Action = {
+                        Show-SetupConfigurationOwnershipForPath -ConfigPath (Join-Path $MainRepoWorkingRoot 'alm-config.psd1')
+                    }
+                }
+                $runnerStep = [pscustomobject]@{
+                    Name = 'Configure job runners'
+                    IsComplete = $true
+                    IsOptional = $true
+                    Summary = {
+                        Get-SetupRunnerConfigurationSummary -Configuration $wizardState.RunnerConfiguration
+                    }.GetNewClosure()
+                    Action = {
+                        $wizardState.RunnerConfiguration = Invoke-SetupRunnerConfigurationEditor `
+                            -Provider azDO `
+                            -InitialConfiguration $wizardState.RunnerConfiguration `
+                            -HelpDocRelativePath 'docs/config/alm-config.md' `
+                            -HelpRef $ALM4DataverseRef
+                    }.GetNewClosure()
+                }
+                $null = Invoke-SetupWizard `
+                    -Title 'Advanced Azure DevOps settings' `
+                    -Steps (@($runnerStep) + @($ownershipStep) + @($runtimeDependencySteps) + @($buildExportTuningSteps) + @($moduleStep)) `
+                    -ApplyAction { return $true } `
+                    -ApplyActionName 'Back to setup' `
+                    -ReturnToCaller `
+                    -HelpDocRelativePath 'docs/setup/automated-setup.md' `
+                    -HelpRef $ALM4DataverseRef
+                if ($null -ne $ProviderOptions) {
+                    $ProviderOptions['runner'] = $wizardState.RunnerConfiguration
+                }
             }
         },
         [pscustomobject]@{
             Name = 'Preview changes'
+            Help = Get-SetupStepHelpText -Name 'Preview changes'
             HelpDocRelativePath = 'docs/setup/automated-setup.md'
             Action = {
+                # Preview cannot report a thrown validation error the way Apply does,
+                # so an invalid hand-edited dependency or tuning value returns to the
+                # menu instead.
+                $runtimeDependencyErrors = @(Get-SetupRuntimeDependencyIssue `
+                        -Configuration $wizardState.RuntimeDependencies `
+                        -Defaults $wizardState.RuntimeDependencyDefaults |
+                        Where-Object { $_.Severity -eq 'Error' })
+                if ($runtimeDependencyErrors.Count -gt 0) {
+                    Write-Host "Fix the Advanced runtime dependencies before previewing: $($runtimeDependencyErrors[0].Message)" -ForegroundColor Yellow
+                    return
+                }
+                $moduleErrors = @(Get-SetupModuleConfigurationIssue -Configuration $wizardState.Modules | Where-Object Severity -eq 'Error')
+                if ($moduleErrors.Count -gt 0) {
+                    Write-Host "Fix the Bicep and Terraform modules before previewing: $($moduleErrors[0].Message)" -ForegroundColor Yellow
+                    return
+                }
+                $dataJobSettingError = Get-SetupDataJobSettingError -Settings $wizardState.DataJobSettings
+                if (-not [string]::IsNullOrWhiteSpace($dataJobSettingError)) {
+                    Write-Host "Fix the data scheduling setting before previewing: $dataJobSettingError" -ForegroundColor Yellow
+                    return
+                }
+                $tuningErrors = @(Get-SetupBuildExportTuningIssue -Settings $wizardState.BuildExportTuning | Where-Object { $_.Severity -eq 'Error' })
+                if ($tuningErrors.Count -gt 0) {
+                    Write-Host "Fix the Advanced build, export and deployment settings before previewing: $($tuningErrors[0].Message)" -ForegroundColor Yellow
+                    return
+                }
+
+                Show-SetupConfigurationOwnershipForPath `
+                    -ConfigPath (Join-Path $MainRepoWorkingRoot 'alm-config.psd1') `
+                    -Heading 'Configuration ownership'
+
                 $artifactPreview = Get-AzDoSetupArtifactsPreview `
                     -RepoRoot $MainRepoWorkingRoot `
                     -CopyRoot $SharedRepositoryState.CopyRoot `
@@ -781,7 +996,13 @@ function Invoke-AzDoBranchAwareSetup {
                     -ConfigurationSettings $wizardState.ConfigurationSettings `
                     -SolutionData $wizardState.SolutionData `
                     -Data $(if ($wizardState.DataEntriesChanged) { @($wizardState.DataEntries) } else { $null }) `
+                    -DataJobSettings $(if ($wizardState.DataJobSettingsChanged) { $wizardState.DataJobSettings } else { $null }) `
                     -SolutionCheckerSettings $(if ($wizardState.SolutionCheckerSettingsConfigured) { $wizardState.SolutionCheckerSettings } else { $null }) `
+                    -AssetsAndHooks $(if ($wizardState.AssetsAndHooksChanged) { $wizardState.AssetsAndHooks } else { $null }) `
+                    -RuntimeDependencies $(if ($wizardState.RuntimeDependenciesChanged) { $wizardState.RuntimeDependencies } else { $null }) `
+                    -RuntimeDependencyDefaults $wizardState.RuntimeDependencyDefaults `
+                    -BuildExportTuning $(if ($wizardState.BuildExportTuningChanged) { $wizardState.BuildExportTuning } else { $null }) `
+                    -Modules $(if ($wizardState.ModulesChanged) { $wizardState.Modules } else { $null }) `
                     -ApplyConfig:$ApplyConfig
 
                 $resourceChanges = @()
@@ -829,7 +1050,11 @@ function Invoke-AzDoBranchAwareSetup {
                         'Solution source branch'    = $(if ([string]::IsNullOrWhiteSpace($wizardState.SolutionSourceBranch)) { '<none>' } else { $wizardState.SolutionSourceBranch })
                         'Solutions selected'        = [string]$(if ($wizardState.SolutionData) { @($wizardState.SolutionData.Solutions).Count } else { 0 })
                         'Solution checker'          = (Get-SolutionCheckerSettingsSummary -Settings $wizardState.SolutionCheckerSettings)
-                        'Data entries'              = [string]@($wizardState.DataEntries).Count
+                        'Data configuration'        = "$([string]@($wizardState.DataEntries).Count) entries; $(Get-SetupDataJobSettingsSummary -Settings $wizardState.DataJobSettings)$(if ($wizardState.DataJobSettingsChanged) { ' (changed)' } else { '' })"
+                        'Assets and hooks'          = $(if ($wizardState.AssetsAndHooksChanged) { "$(@($wizardState.AssetsAndHooks.Assets).Count) assets; $(@($wizardState.AssetsAndHooks.Hooks.Keys).Count) hook stages" } else { 'Unchanged' })
+                        'Runtime dependencies'      = "$(Get-SetupRuntimeDependencySummary -Configuration $wizardState.RuntimeDependencies -Defaults $wizardState.RuntimeDependencyDefaults)$(if ($wizardState.RuntimeDependenciesChanged) { ' (changed)' } else { ' (unchanged)' })"
+                        'Infrastructure modules'    = "$(@($wizardState.Modules.Modules).Count) module(s)$(if ($wizardState.ModulesChanged) { ' (changed)' } else { '' })"
+                        'Build and export tuning'   = "$(Get-SetupBuildExportTuningSummary -Settings $wizardState.BuildExportTuning)$(if ($wizardState.BuildExportTuningChanged) { ' (changed)' } else { ' (unchanged)' })"
                         'Extension mode'            = $(if ($UseAlm4DataverseExtension) { 'ALM4Dataverse extension enabled' } else { 'ALM4Dataverse extension disabled' })
                         'Files to add'              = [string]@($fileChanges | Where-Object { $_.Status -eq 'Added' }).Count
                         'Files to modify'           = [string]@($fileChanges | Where-Object { $_.Status -eq 'Modified' }).Count
@@ -839,23 +1064,27 @@ function Invoke-AzDoBranchAwareSetup {
 
                     Show-BranchEnvironmentMappingTable -BranchMappings @($wizardState.BranchStates | ForEach-Object {
                         [pscustomobject]@{
-                            BranchName   = $_.BranchName
-                            Environments = @($_.DeploymentEnvironments)
+                            BranchName                     = $_.BranchName
+                            DevEnvironmentConfiguration    = $_.DevEnvironmentConfiguration
+                            Environments                   = @($_.DeploymentEnvironments)
+                            BuildValidationEnabled         = $_.BuildValidationEnabled
+                            BuildValidationEnvironmentName = $_.BuildValidationEnvironmentName
+                            BuildValidationBaselineRelease = $_.BuildValidationBaselineRelease
                         }
                     })
                     foreach ($branchState in @($wizardState.BranchStates)) {
-                        $publishPlan = Get-OptionalObjectPropertyValue -InputObject $branchState -PropertyName 'PublishPlan'
-                        $publishSummary = if ($publishPlan -and $publishPlan.Mode -eq 'PullRequest') {
-                            "Pull request into $($publishPlan.TargetBranch) from $($publishPlan.BranchName)"
+                        $publishPlan = Get-OptionalObjectPropertyValue -InputObject $wizardState -PropertyName 'PublishPlan'
+                        if ($null -eq $publishPlan) {
+                            $publishPlan = Get-OptionalObjectPropertyValue -InputObject $branchState -PropertyName 'PublishPlan'
                         }
-                        elseif ($publishPlan) {
-                            "Direct commit to $($publishPlan.BranchName)"
+                        $publishSummary = if ($publishPlan) {
+                            Get-SetupSinglePublishPlanSummary -PublishPlan $publishPlan
                         }
                         elseif ($PreviewOnly) {
                             '<not selected in preview-only mode>'
                         }
                         else {
-                            '<not configured>'
+                            'Not configured'
                         }
                         Show-KeyValueSummaryTable -Heading "Branch '$($branchState.BranchName)'" -Values ([ordered]@{
                             'Publish mode'             = $publishSummary
@@ -869,6 +1098,10 @@ function Invoke-AzDoBranchAwareSetup {
                     Show-SetupSolutionCheckerSettings `
                         -GlobalSettings $wizardState.SolutionCheckerSettings `
                         -SolutionEntries @(if ($wizardState.SolutionData) { @($wizardState.SolutionData.Solutions) } else { @() })
+                    Show-SetupRuntimeDependencyTable `
+                        -Configuration $wizardState.RuntimeDependencies `
+                        -Defaults $wizardState.RuntimeDependencyDefaults
+                    Show-SetupBuildExportTuningTable -Settings $wizardState.BuildExportTuning
                 }
                 Show-SetupChangeReview `
                     -FileChanges @($artifactPreview.FileChanges) `

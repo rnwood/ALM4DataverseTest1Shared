@@ -508,9 +508,12 @@ function Get-GitHubCredentialsForEnvironment {
                 "Service Principal with Secret (traditional)"
             )
             $authTypeSelection = Select-FromMenu -Title "Select authentication type for the new App Registration" -Items $authTypeItems -PromptGuidanceLines @(
-                'Choose between workload identity federation and client-secret authentication.',
-                'Workload identity federation is recommended when supported because it removes shared secret management.'
-            ) -PromptGuidanceDocRelativePath 'docs/config/github-secrets.md' -PromptGuidanceRef $ALM4DataverseRef
+                'A deployment app is the identity that pipelines use to sign in to your Dataverse environments.',
+                'Workload identity federation (WIF) is strongly recommended. Pipelines prove who they are without a password, so there is no secret to leak or expire.'
+            ) -ItemHelp @{
+                $authTypeItems[0] = 'Recommended. No password to store, rotate or leak.'
+                $authTypeItems[1] = 'Uses a password (client secret) that expires and must be stored safely. Choose this only if WIF is not possible.'
+            } -PromptGuidanceDocRelativePath 'docs/config/github-secrets.md' -PromptGuidanceRef $ALM4DataverseRef
             if ($null -eq $authTypeSelection) { throw "No authentication type selected." }
 
             $authType = if ($authTypeSelection -eq 0) { 'WIF' } else { 'Secret' }
@@ -698,6 +701,41 @@ function Invoke-GitHubCliAuthenticationCommand {
     }
 }
 
+function Invoke-GitHubCliCapture {
+    <#
+    .SYNOPSIS
+        Captures GitHub CLI output and its native exit code without promoting stderr.
+    .DESCRIPTION
+        GitHub CLI writes expected authentication failures, such as "not logged in",
+        to stderr. Capture those results explicitly so callers can decide whether
+        the exit code is an expected state or a setup failure.
+    .PARAMETER Arguments
+        Arguments passed to gh.
+    .OUTPUTS
+        PSCustomObject with Output and ExitCode properties.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][string[]]$Arguments
+    )
+
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = @(& gh @Arguments 2>&1)
+        $exitCode = [int]$LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+
+    return [pscustomobject]@{
+        Output   = $output
+        ExitCode = $exitCode
+    }
+}
+
 function Get-GitHubCliScopeState {
     <#
     .SYNOPSIS
@@ -713,15 +751,15 @@ function Get-GitHubCliScopeState {
     [OutputType([pscustomobject])]
     param()
 
-    $statusOutput = @(& gh auth status --hostname github.com 2>&1)
-    if ($LASTEXITCODE -ne 0) {
+    $statusProbe = Invoke-GitHubCliCapture -Arguments @('auth', 'status', '--hostname', 'github.com')
+    if ($statusProbe.ExitCode -ne 0) {
         return [pscustomobject]@{ Known = $false; Scopes = @() }
     }
 
     $scopeValue = ''
     $firstReportedScopeValue = ''
     $inActiveAccount = $false
-    foreach ($line in $statusOutput) {
+    foreach ($line in $statusProbe.Output) {
         $cleanLine = [regex]::Replace([string]$line, '\x1b\[[0-9;?]*[ -/]*[@-~]', '')
         $activeMatch = [regex]::Match($cleanLine, 'Active account:\s*(true|false)')
         if ($activeMatch.Success) {
@@ -828,11 +866,7 @@ function Initialize-GitHubSetupAuthentication {
     Write-Section -Message 'Authenticating with GitHub'
 
     $ghStatusProbe = Invoke-WithSpectreStatus -Status 'Checking GitHub CLI authentication status...' -ScriptBlock {
-        $output = @(& gh auth status --hostname github.com 2>&1)
-        return [pscustomobject]@{
-            Output   = $output
-            ExitCode = $LASTEXITCODE
-        }
+        Invoke-GitHubCliCapture -Arguments @('auth', 'status', '--hostname', 'github.com')
     }
     $hasExistingGitHubLogin = ($ghStatusProbe.ExitCode -eq 0)
 
@@ -843,7 +877,8 @@ function Initialize-GitHubSetupAuthentication {
         Write-Host 'Using the authenticated GitHub CLI login.' -ForegroundColor Green
     }
     elseif ($hasExistingGitHubLogin) {
-        $existingGhUser = (& gh api user --jq '.login' 2>&1 | Out-String).Trim()
+        $existingGhUserProbe = Invoke-GitHubCliCapture -Arguments @('api', 'user', '--jq', '.login')
+        $existingGhUser = (@($existingGhUserProbe.Output) -join [Environment]::NewLine).Trim()
 
         $ghMenuItems = @()
         if (-not [string]::IsNullOrWhiteSpace($existingGhUser)) {
@@ -897,8 +932,9 @@ function Initialize-GitHubSetupAuthentication {
 
     Initialize-GitHubCliWorkflowScope -ApplyConfig:$ApplyConfig -Headless:$Headless
 
-    $script:ghUser = (& gh api user --jq '.login' 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) {
+    $ghUserProbe = Invoke-GitHubCliCapture -Arguments @('api', 'user', '--jq', '.login')
+    $script:ghUser = (@($ghUserProbe.Output) -join [Environment]::NewLine).Trim()
+    if ($ghUserProbe.ExitCode -ne 0) {
         if (-not $ApplyConfig) {
             throw 'Failed to determine GitHub username.'
         }
@@ -910,8 +946,9 @@ function Initialize-GitHubSetupAuthentication {
     }
 
     $script:ghUserId = $null
-    $ghUserIdRaw = (& gh api user --jq '.id' 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -eq 0 -and $ghUserIdRaw -match '^\d+$') {
+    $ghUserIdProbe = Invoke-GitHubCliCapture -Arguments @('api', 'user', '--jq', '.id')
+    $ghUserIdRaw = (@($ghUserIdProbe.Output) -join [Environment]::NewLine).Trim()
+    if ($ghUserIdProbe.ExitCode -eq 0 -and $ghUserIdRaw -match '^\d+$') {
         $script:ghUserId = [int]$ghUserIdRaw
     }
 

@@ -49,6 +49,7 @@ function Update-DeployPipelineInWorkingTree {
     $escapedSharedRepositoryRef = ([string]$SharedRepositoryRef).Replace("'", "''")
     $escapedBuildPipelineName = ([string]$BuildPipelineName).Replace("'", "''")
     $templateVersion = Get-AlmSharedTemplateVersion
+    $runnerJson = ConvertTo-Json -InputObject (Get-SetupEffectiveRunner -Provider azDO -Scope deployment -Configuration (Get-SetupActiveRunnerConfiguration)) -Depth 10 -Compress
     if (-not (Test-Path -LiteralPath $deployYamlPath)) {
         $deployDirectory = Split-Path -Parent $deployYamlPath
         if (-not (Test-Path -LiteralPath $deployDirectory)) {
@@ -102,9 +103,9 @@ stages:
         $originalContent = $updatedContent
     }
 
-    # Pipeline resource triggers resolve BUILD by name. Rewrite the reference so a
-    # regenerated caller adopts the repository-qualified pipeline name. ApplyConfig
-    # preserves it because that mode never renames pipeline definitions.
+    # Pipeline resource triggers resolve BUILD by name. New callers use the
+    # repository-qualified pipeline name; ApplyConfig preserves an existing reference
+    # because it does not rename pipeline definitions.
     if (-not $PreserveBuildPipelineSource) {
         $sourcePattern = '(?m)^(\s*source:\s*)([''"]?)[^''"\r\n]+\2(\s*)$'
         $updatedContent = [regex]::Replace($originalContent, $sourcePattern, { param($match) $match.Groups[1].Value + "'" + $escapedBuildPipelineName + "'" + $match.Groups[3].Value })
@@ -136,7 +137,7 @@ stages:
                     elseif ($parameterLine -match '^\s{6}useAlm4DataverseExtension:') {
                         $inExtraParameter = $false
                     }
-                    elseif ($parameterLine -match '^\s{6}sharedTemplateVersion:') {
+                    elseif ($parameterLine -match '^\s{6}(runner|sharedTemplateVersion):') {
                         $inExtraParameter = $false
                     }
                     elseif ($parameterLine -match '^\s{6}\S') {
@@ -165,6 +166,7 @@ stages:
         $newStages += "    parameters:`n"
         $newStages += "      environmentName: $($env.ShortName)`n"
         $newStages += "      useAlm4DataverseExtension: $($UseAlm4DataverseExtension.ToString().ToLowerInvariant())`n"
+        $newStages += "      runner: $runnerJson`n"
         $newStages += "      sharedTemplateVersion: '$templateVersion'`n"
         if ($preservedParameterLines.ContainsKey([string]$env.ShortName)) {
             foreach ($preservedLine in $preservedParameterLines[[string]$env.ShortName]) {
@@ -294,11 +296,12 @@ function Publish-AzDoRepoChange {
                 throw "Pull request creation failed: $pullRequestError The changes were pushed to '$($PublishPlan.BranchName)'. Open a pull request from that branch into '$($PublishPlan.TargetBranch)', or apply the changed files from the 'apply-config-files' artifact ($artifactDirectory) and commit them."
             }
 
-            if ($pullRequest -and $pullRequest._links -and $pullRequest._links.web -and $pullRequest._links.web.href) {
-                $pullRequestUrl = $pullRequest._links.web.href
-            }
-            elseif ($pullRequest -and $pullRequest.url) {
-                $pullRequestUrl = $pullRequest.url
+            if ($pullRequest) {
+                $webLinks = Get-OptionalObjectPropertyValue -InputObject (Get-OptionalObjectPropertyValue -InputObject $pullRequest -PropertyName '_links') -PropertyName 'web'
+                $pullRequestUrl = [string](Get-OptionalObjectPropertyValue -InputObject $webLinks -PropertyName 'href')
+                if ([string]::IsNullOrWhiteSpace($pullRequestUrl)) {
+                    $pullRequestUrl = [string](Get-OptionalObjectPropertyValue -InputObject $pullRequest -PropertyName 'url')
+                }
             }
         }
 
@@ -337,16 +340,28 @@ function Invoke-AzDoSetupArtifactGeneration {
         [Parameter(Mandatory)][bool]$UseAlm4DataverseExtension,
         [Parameter()][AllowNull()][array]$Solutions,
         [Parameter()][AllowNull()][array]$Data,
+        [Parameter()][AllowNull()]$DataJobSettings,
+        [Parameter()][AllowNull()][pscustomobject]$AssetsAndHooks,
         [Parameter()][AllowEmptyCollection()][array]$DeploymentEnvironments = @(),
         [Parameter()][AllowEmptyCollection()][array]$DeployWorkflowBranchDefinitions = @(),
         [Parameter()][bool]$BuildValidationEnabled = $false,
         [Parameter()][AllowEmptyString()][string]$BuildValidationEnvironmentName = '',
-        [Parameter()][AllowEmptyString()][string]$BuildValidationBaselineRelease = '',
         [Parameter()][System.Collections.IDictionary]$BuildValidationEnvironments = @{},
         [Parameter()][System.Collections.IDictionary]$SetupSettings,
         [Parameter()][AllowNull()][System.Collections.IDictionary]$SolutionCheckerSettings,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencies,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencyDefaults,
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$BuildExportTuning,
+        [Parameter()][AllowNull()][pscustomobject]$Modules,
         [Parameter()][switch]$PreserveDeployBuildPipelineSource
     )
+
+    $script:SetupRunnerConfiguration = if ($SetupSettings -and $SetupSettings.Contains('runner')) {
+        Get-SetupRunnerConfiguration -Configuration @{ runner = $SetupSettings.runner }
+    }
+    else {
+        @{}
+    }
 
     Sync-CopyToYourRepoIntoGitRepo `
         -SourceRoot $CopyRoot `
@@ -357,11 +372,16 @@ function Invoke-AzDoSetupArtifactGeneration {
     Update-AlmConfigInWorkingTree `
         -Solutions $Solutions `
         -Data $Data `
+        -DataJobSettings $DataJobSettings `
+        -AssetsAndHooks $AssetsAndHooks `
         -BuildValidationEnabled $BuildValidationEnabled `
-        -BuildValidationBaselineRelease $BuildValidationBaselineRelease `
         -RepoRoot $RepoRoot `
         -SetupSettings $SetupSettings `
-        -SolutionCheckerSettings $SolutionCheckerSettings | Out-Null
+        -SolutionCheckerSettings $SolutionCheckerSettings `
+        -RuntimeDependencies $RuntimeDependencies `
+        -RuntimeDependencyDefaults $RuntimeDependencyDefaults `
+        -BuildExportTuning $BuildExportTuning `
+        -Modules $Modules | Out-Null
 
     Update-AzDoBuildPipelineInWorkingTree `
         -RepoRoot $RepoRoot `
@@ -398,7 +418,7 @@ function Invoke-AzDoSetupArtifactGeneration {
             -SharedRepositoryName $SharedRepositoryName `
             -SharedRepositoryRef $SharedRepositoryRef `
             -UseAlm4DataverseExtension $UseAlm4DataverseExtension `
-            -BuildPipelineName $(if ($PreserveDeployBuildPipelineSource) { 'BUILD' } else { Get-AzDoPipelineDefinitionName -RepositoryName ([string](Get-OptionalObjectPropertyValue -InputObject $MainRepo -PropertyName 'Name')) -PipelineName 'BUILD' }) `
+            -BuildPipelineName (Get-AzDoPipelineDefinitionName -RepositoryName ([string](Get-OptionalObjectPropertyValue -InputObject $MainRepo -PropertyName 'Name')) -PipelineName 'BUILD') `
             -PreserveBuildPipelineSource:$PreserveDeployBuildPipelineSource | Out-Null
     }
 }
@@ -432,14 +452,19 @@ function Publish-AzDoBranchSetupChange {
         [Parameter(Mandatory)][bool]$UseAlm4DataverseExtension,
         [Parameter()][AllowNull()][array]$Solutions,
         [Parameter()][AllowNull()][array]$Data,
+        [Parameter()][AllowNull()]$DataJobSettings,
+        [Parameter()][AllowNull()][pscustomobject]$AssetsAndHooks,
         [Parameter()][array]$DeploymentEnvironments,
         [Parameter()][AllowEmptyCollection()][array]$DeployWorkflowBranchDefinitions = @(),
         [Parameter()][bool]$BuildValidationEnabled = $false,
         [Parameter()][AllowEmptyString()][string]$BuildValidationEnvironmentName = '',
-        [Parameter()][AllowEmptyString()][string]$BuildValidationBaselineRelease = '',
         [Parameter()][System.Collections.IDictionary]$BuildValidationEnvironments = @{},
         [Parameter()][System.Collections.IDictionary]$SetupSettings,
         [Parameter()][AllowNull()][System.Collections.IDictionary]$SolutionCheckerSettings,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencies,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencyDefaults,
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$BuildExportTuning,
+        [Parameter()][AllowNull()][pscustomobject]$Modules,
         [Parameter()][switch]$PreserveDeployBuildPipelineSource
     )
 
@@ -465,6 +490,12 @@ function Publish-AzDoBranchSetupChange {
 
         & git -c "http.extraheader=AUTHORIZATION: bearer $AccessToken" -c credential.interactive=never ls-remote --exit-code --heads origin $DefaultBranch 2>&1 | Out-Null
         $defaultBranchExistsOnOrigin = ($LASTEXITCODE -eq 0)
+
+        $publishBranchExistsOnOrigin = $false
+        if ($PublishPlan.Mode -eq 'PullRequest') {
+            & git show-ref --verify --quiet "refs/remotes/origin/$($PublishPlan.BranchName)" 2>$null
+            $publishBranchExistsOnOrigin = ($LASTEXITCODE -eq 0)
+        }
 
         $seedRef = if ($targetBranchExistsOnOrigin) {
             "origin/$ConfiguredBranch"
@@ -516,7 +547,19 @@ function Publish-AzDoBranchSetupChange {
         $hasLocalHeadCommit = ($LASTEXITCODE -eq 0)
 
         if ($PublishPlan.Mode -eq 'PullRequest') {
-            $workingBaseRef = if ($targetBranchExistsOnOrigin) { "origin/$ConfiguredBranch" } elseif ($seedRef) { $seedRef } else { 'HEAD' }
+            # A prior Apply can push this branch before a later step fails; continue it rather than resetting its history.
+            $workingBaseRef = if ($publishBranchExistsOnOrigin) {
+                "origin/$($PublishPlan.BranchName)"
+            }
+            elseif ($targetBranchExistsOnOrigin) {
+                "origin/$ConfiguredBranch"
+            }
+            elseif ($seedRef) {
+                $seedRef
+            }
+            else {
+                'HEAD'
+            }
             & git checkout -B $PublishPlan.BranchName $workingBaseRef 2>&1 | Out-Null
             if ($LASTEXITCODE -ne 0) {
                 throw "Failed to create or switch to working branch '$($PublishPlan.BranchName)'."
@@ -548,14 +591,19 @@ function Publish-AzDoBranchSetupChange {
             -UseAlm4DataverseExtension $UseAlm4DataverseExtension `
             -Solutions $Solutions `
             -Data $Data `
+            -DataJobSettings $DataJobSettings `
+            -AssetsAndHooks $AssetsAndHooks `
             -DeploymentEnvironments $DeploymentEnvironments `
             -DeployWorkflowBranchDefinitions $DeployWorkflowBranchDefinitions `
             -BuildValidationEnabled $BuildValidationEnabled `
             -BuildValidationEnvironmentName $BuildValidationEnvironmentName `
-            -BuildValidationBaselineRelease $BuildValidationBaselineRelease `
             -BuildValidationEnvironments $BuildValidationEnvironments `
             -SetupSettings $SetupSettings `
             -SolutionCheckerSettings $SolutionCheckerSettings `
+            -RuntimeDependencies $RuntimeDependencies `
+            -RuntimeDependencyDefaults $RuntimeDependencyDefaults `
+            -BuildExportTuning $BuildExportTuning `
+            -Modules $Modules `
             -PreserveDeployBuildPipelineSource:$PreserveDeployBuildPipelineSource
 
         $publishResult = Publish-AzDoRepoChange -RepoRoot $RepoRoot -PublishPlan $PublishPlan -AccessToken $AccessToken -Repository $Repository

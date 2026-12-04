@@ -162,22 +162,31 @@ function Update-AlmConfigInRepoClone {
         Updates the alm-config.psd1 file in a local clone with the selected solutions.
     .DESCRIPTION
         Null Solutions means selection was skipped and preserves the existing list;
-        an empty array explicitly clears it. Always updates the BUILD-validation
-        solutionCheck default and baseline release, and replaces the global checker
-        block when SolutionCheckerSettings is supplied. Targeted shared setters retain
-        extended config. ShouldProcess refusal returns false; successful writes emit no
-        result object.
+        an empty array explicitly clears it. A non-null DataJobSettings writes
+        dataJobs.maxParallel and removes a reset key while preserving other scheduler
+        settings. Always updates the BUILD-validation solutionCheck default and baseline
+        release, and replaces the global checker block when SolutionCheckerSettings is
+        supplied. A non-null RuntimeDependencies writes explicit versions and removes
+        reset keys so shared defaults apply again. A non-null BuildExportTuning writes
+        only changed build, export and deployment overrides and removes reset keys so
+        shared defaults apply again. Targeted shared setters retain extended config.
+        ShouldProcess refusal returns false; successful writes emit no result object.
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     [OutputType([bool])]
     param(
         [Parameter()][AllowNull()][array]$Solutions,
         [Parameter()][AllowNull()][array]$Data,
+        [Parameter()][AllowNull()]$DataJobSettings,
+        [Parameter()][AllowNull()][pscustomobject]$AssetsAndHooks,
         [Parameter(Mandatory)][bool]$BuildValidationEnabled,
-        [Parameter()][AllowEmptyString()][string]$BuildValidationBaselineRelease = '',
         [Parameter(Mandatory)][string]$RepoRoot,
         [Parameter()][System.Collections.IDictionary]$SetupSettings,
-        [Parameter()][AllowNull()][System.Collections.IDictionary]$SolutionCheckerSettings
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$SolutionCheckerSettings,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencies,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencyDefaults,
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$BuildExportTuning,
+        [Parameter()][AllowNull()][pscustomobject]$Modules
     )
 
     if (-not $PSCmdlet.ShouldProcess($RepoRoot, 'Update ALM configuration')) { return $false }
@@ -197,8 +206,28 @@ function Update-AlmConfigInRepoClone {
     if ($null -ne $Data) {
         [void](Set-AlmConfigDataInFile -ConfigPath $configPath -Data @($Data) -CreateIfMissing -TemplatePath $templatePath)
     }
+    if ($null -ne $DataJobSettings) {
+        [void](Set-AlmConfigDataJobSettingsInFile -ConfigPath $configPath -Settings $DataJobSettings -CreateIfMissing -TemplatePath $templatePath)
+    }
+    if ($null -ne $AssetsAndHooks) {
+        [void](Set-AlmDeploymentAssetsAndHooksInFile -ConfigPath $configPath -Configuration $AssetsAndHooks -CreateIfMissing -TemplatePath $templatePath)
+    }
     if ($SetupSettings) {
         [void](Set-AlmConfigSetupSettingsInFile -ConfigPath $configPath -Settings $SetupSettings -CreateIfMissing -TemplatePath $templatePath)
+    }
+    if ($null -ne $RuntimeDependencies) {
+        [void](Set-AlmConfigRuntimeDependenciesInFile `
+                -ConfigPath $configPath `
+                -Configuration $RuntimeDependencies `
+                -Defaults $RuntimeDependencyDefaults `
+                -CreateIfMissing `
+                -TemplatePath $templatePath)
+    }
+    if ($null -ne $BuildExportTuning) {
+        [void](Set-AlmConfigBuildExportTuningInFile -ConfigPath $configPath -Settings $BuildExportTuning -CreateIfMissing -TemplatePath $templatePath)
+    }
+    if ($null -ne $Modules) {
+        [void](Set-AlmConfigModulesInFile -ConfigPath $configPath -Configuration $Modules -CreateIfMissing -TemplatePath $templatePath)
     }
     # BUILD validation owns solutionCheck.enabled only until the user reviews the
     # global checker settings; the reviewed block then replaces enabled and the other
@@ -207,9 +236,7 @@ function Update-AlmConfigInRepoClone {
     if ($null -ne $SolutionCheckerSettings) {
         [void](Set-AlmConfigSolutionCheckerInFile -ConfigPath $configPath -Settings $SolutionCheckerSettings -CreateIfMissing -TemplatePath $templatePath)
     }
-    $effectiveBaselineRelease = if ($SetupSettings) { '' } else { $BuildValidationBaselineRelease }
-    [void](Set-AlmConfigBuildValidationBaselineReleaseInFile -ConfigPath $configPath -BaselineRelease $effectiveBaselineRelease -CreateIfMissing -TemplatePath $templatePath)
-    Write-Host "Updated alm-config.psd1 with $($effectiveSolutions.Count) solution(s); solutionCheck.enabled=$BuildValidationEnabled; buildValidation.baselineRelease='$effectiveBaselineRelease'."
+    Write-Host "Updated alm-config.psd1 with $($effectiveSolutions.Count) solution(s); solutionCheck.enabled=$BuildValidationEnabled."
 }
 
 function Update-BuildWorkflowInRepoClone {
@@ -235,6 +262,9 @@ function Update-BuildWorkflowInRepoClone {
     )
 
     if (-not $PSCmdlet.ShouldProcess($RepoRoot, 'Update GitHub BUILD workflow')) { return $false }
+    $runnerConfiguration = Get-SetupActiveRunnerConfiguration
+    $buildRunsOn = Get-SetupGitHubRunsOnValue -Scope build -Configuration $runnerConfiguration
+    $buildContainer = Get-SetupGitHubContainerYaml -Scope build -Configuration $runnerConfiguration
 
     $buildWorkflowPath = Join-Path $RepoRoot '.github/workflows/BUILD.yml'
     $existingContent = if (Test-Path -LiteralPath $buildWorkflowPath) {
@@ -316,7 +346,8 @@ function Update-BuildWorkflowInRepoClone {
 jobs:
     build-validation:
         if: $branchValidationCondition
-        runs-on: ubuntu-latest
+        $buildRunsOn
+        $buildContainer
         timeout-minutes: 360
         environment:
             name: $branchEnvironmentExpression
@@ -339,7 +370,8 @@ $branchSecretsInput
 
     build:
         if: $branchNoValidationCondition
-        runs-on: ubuntu-latest
+        $buildRunsOn
+        $buildContainer
         timeout-minutes: 360
         permissions:
             contents: write
@@ -361,7 +393,8 @@ $branchSecretsInput
         $buildJobs = @"
 jobs:
     build:
-        runs-on: ubuntu-latest
+        $buildRunsOn
+        $buildContainer
         timeout-minutes: 360
 $environmentBlock        permissions:
             contents: write
@@ -440,6 +473,9 @@ function Update-ExportWorkflowInRepoClone {
     )
 
     if (-not $PSCmdlet.ShouldProcess($RepoRoot, 'Update GitHub EXPORT workflow')) { return $false }
+    $runnerConfiguration = Get-SetupActiveRunnerConfiguration
+    $exportRunsOn = Get-SetupGitHubRunsOnValue -Scope export -Configuration $runnerConfiguration
+    $exportContainer = Get-SetupGitHubContainerYaml -Scope export -Configuration $runnerConfiguration
 
     $exportWorkflowPath = Join-Path $RepoRoot '.github/workflows/EXPORT.yml'
     $existingContent = if (Test-Path -LiteralPath $exportWorkflowPath) {
@@ -479,7 +515,8 @@ permissions:
 
 jobs:
   export:
-    runs-on: ubuntu-latest
+    $exportRunsOn
+    $exportContainer
     timeout-minutes: 360
     environment:
       name: `${{ format('Dev-{0}', github.ref_name) }}
@@ -537,6 +574,9 @@ function Update-ImportWorkflowInRepoClone {
     )
 
     if (-not $PSCmdlet.ShouldProcess($RepoRoot, 'Update GitHub IMPORT workflow')) { return $false }
+    $runnerConfiguration = Get-SetupActiveRunnerConfiguration
+    $importRunsOn = Get-SetupGitHubRunsOnValue -Scope import -Configuration $runnerConfiguration
+    $importContainer = Get-SetupGitHubContainerYaml -Scope import -Configuration $runnerConfiguration
 
     $importWorkflowPath = Join-Path $RepoRoot '.github/workflows/IMPORT.yml'
     $existingContent = if (Test-Path -LiteralPath $importWorkflowPath) {
@@ -566,7 +606,8 @@ on:
 
 jobs:
   import:
-    runs-on: ubuntu-latest
+    $importRunsOn
+    $importContainer
     timeout-minutes: 360
     environment:
       # Read environment-scoped credentials without recording a release deployment.
@@ -625,6 +666,9 @@ function Update-DeployWorkflowInRepoClone {
     )
 
     if (-not $PSCmdlet.ShouldProcess($RepoRoot, 'Update GitHub DEPLOY workflow')) { return $false }
+    $runnerConfiguration = Get-SetupActiveRunnerConfiguration
+    $deploymentRunsOn = Get-SetupGitHubRunsOnValue -Scope deployment -Configuration $runnerConfiguration
+    $deploymentContainer = Get-SetupGitHubContainerYaml -Scope deployment -Configuration $runnerConfiguration
 
     $deployFilePath = Join-Path $RepoRoot ".github/workflows/DEPLOY-$Branch.yml"
     $existingContent = if (Test-Path -LiteralPath $deployFilePath) {
@@ -800,7 +844,14 @@ function Update-DeployWorkflowInRepoClone {
             }
         }
 
-        $lines.Add('    runs-on: ubuntu-latest')
+        foreach ($runnerLine in $deploymentRunsOn -split "`r?`n") {
+            $lines.Add("    $runnerLine")
+        }
+        if (-not [string]::IsNullOrWhiteSpace($deploymentContainer)) {
+            foreach ($containerLine in $deploymentContainer -split "`r?`n") {
+                $lines.Add("    $containerLine")
+            }
+        }
         $lines.Add('    timeout-minutes: 360')
         $lines.Add("    environment: '$envNameEscaped'")
         $lines.Add('    concurrency:')

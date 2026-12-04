@@ -17,6 +17,23 @@ BeforeAll {
 }
 
 Describe 'Workflow and pipeline YAML validation' {
+    It 'publishes only a completed pre-validation BUILD snapshot on both providers' {
+        $azdo = Get-Content -LiteralPath (Join-Path $repoRoot 'pipelines/templates/build.yml') -Raw
+        $github = Get-Content -LiteralPath (Join-Path $repoRoot '.github/actions/build/action.yml') -Raw
+        $azdo.IndexOf('snapshot-build-artifacts.ps1') | Should -BeLessThan $azdo.IndexOf('resolvebuildvalidationbaseline.ps1')
+        $azdo.IndexOf('snapshot-build-artifacts.ps1') | Should -BeLessThan $azdo.IndexOf('Deploy baseline and candidate to BUILD validation environment')
+        $azdo | Should -Match "condition: and\(always\(\), eq\(variables\['BuildSnapshotStarted'\], 'true'\)\)"
+        ([regex]::Matches($azdo, "condition: and\(always\(\), eq\(variables\['snapshot\.Ready'\], 'true'\)")).Count | Should -Be 3
+        $azdo.IndexOf('snapshot-build-artifacts.ps1') | Should -BeLessThan $azdo.IndexOf('variable=Ready;isOutput=true')
+        $azdo | Should -Match 'targetPath: ''\$\(snapshot\.BaselinePath\)'''
+        $azdo | Should -Match 'targetPath: ''\$\(snapshot\.PublishPath\)'''
+        $azdo | Should -Not -Match 'targetPath: ''\$\(Build\.ArtifactStagingDirectory\)'
+        $github.IndexOf('snapshot-build-artifacts.ps1') | Should -BeLessThan $github.IndexOf('deploy-build-validation.ps1" `')
+        ([regex]::Matches($github, "if: always\(\) && steps\.build-and-validation\.outputs\.publish_path != ''")).Count | Should -Be 2
+        $github | Should -Not -Match 'path: \$\{\{ github\.workspace \}\}/artifacts/'
+        $github | Should -Match 'catch \{\s*\$buildError = \$_'
+    }
+
     It 'parses every repository workflow, action, and Azure DevOps pipeline YAML file' {
         $failures = [System.Collections.Generic.List[string]]::new()
         foreach ($file in $script:yamlFiles) {
@@ -100,6 +117,15 @@ Describe 'Workflow and pipeline YAML validation' {
         $fallbackGroup | Should -BeLessThan $branchGroup
         ([regex]::Matches($buildTemplate, 'group: ''Environment-\$\{\{ parameters\.buildEnvironmentName \}\}''')).Count |
             Should -Be 1
+        $buildTemplate | Should -Not -Match 'PowerPlatformSPN:\s*\$\(BuildValidationEnvironmentName\)'
+        ([regex]::Matches($buildTemplate, 'PowerPlatformSPN:\s*\$\{\{ parameters\.buildEnvironmentName \}\}')).Count |
+            Should -Be 2
+        ([regex]::Matches($buildTemplate, 'PowerPlatformSPN:\s*\$\{\{ branch\.value \}\}')).Count |
+            Should -Be 2
+        [regex]::IsMatch(
+            $buildTemplate,
+            "(?ms)^        - pwsh: \|(?:(?!^        - ).)*?^          displayName: 'Install Dependencies, Connect and Build artifacts'"
+        ) | Should -BeTrue
     }
 
     It 'signs in to Az PowerShell from the selected Azure DevOps service connection before DEPLOY' {

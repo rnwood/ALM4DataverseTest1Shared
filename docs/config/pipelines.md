@@ -1,6 +1,9 @@
 # Pipeline, Action, And Script Reference
 
-Use this reference when customizing the supplied callers. For ordinary operation, follow the [usage guides](../../README.md#documentation). Solution and hook settings are in the [ALM configuration reference](alm-config.md).
+Use this reference when customizing workflows or pipelines that call the shared
+automation. These files are sometimes called *callers*. For ordinary operation, follow
+the [usage guides](../../README.md#documentation). Solution and hook settings are in
+the [ALM configuration reference](alm-config.md).
 
 ## GitHub Composite Actions
 
@@ -10,13 +13,18 @@ each job. These are composite actions invoked from `steps`, not reusable workflo
 invoked directly from `jobs`. Only `CLEANUP-RELEASES` is copied as-is from the shared
 repository's `copy-to-your-repo` scaffold.
 
+Job placement is configured in the `runner` section of
+[`alm-config.psd1`](alm-config.md#job-runners). Setup resolves the provider default
+and any job-scope override into the generated caller. The shared action or template
+does not choose a different runner at runtime.
+
 The templates reference `ALM4Dataverse/ALM4Dataverse/.github/actions/<action>@main`.
 Setup substitutes its selected ALM4Dataverse ref.
 
 > [!TIP]
 > Pin a tested release tag or commit for controlled upgrades. Update all four action
 > references and the cleanup workflow consistently. A private fork must also allow
-> consuming repositories to use its actions.
+> application repositories to use its actions.
 
 ### Common Inputs
 
@@ -149,8 +157,8 @@ change `alm-config.psd1`, commit it, and re-run setup to regenerate the pipeline
 
 | Template | Parameter | Type | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| [build](../../pipelines/templates/build.yml) | `buildEnvironmentName` | String | `''` | Validation service connection and `Environment-<name>` variable group used only when no branch mapping is configured. |
-| build | `buildValidationEnvironments` | Object map | `{}` | Maps application branch names to validation service connection names; the matching branch selects its `Environment-<name>` variable group. A non-empty map is authoritative: branches without an entry do not validate. Setup generates this map from `branches.<branch>.buildValidation.environmentName`. |
+| [build](../../pipelines/templates/build.yml) | `buildEnvironmentName` | String | `''` | Validation service connection and `Environment-<name>` variable group used only when no branch mapping is configured. The selected service connection is compiled as a literal pipeline input. |
+| build | `buildValidationEnvironments` | Object map | `{}` | Maps application branch names to validation service connection names; a matching branch compiles its service connection as a literal and selects its `Environment-<name>` variable group. A non-empty map is authoritative: branches without an entry do not validate. Setup generates this map from `branches.<branch>.buildValidation.environmentName`. |
 | build | `useAlm4DataverseExtension` | Boolean | `true` | Use the ALM4Dataverse connection-variable task. |
 | build | `sharedTemplateVersion` | String | `''` | Shared template version this caller was generated for; a missing or stale value fails the pipeline's first step with a regeneration instruction. |
 | build | `secretVariables` | List of names | `[]` | Secret variables from the selected validation group to expose to connected build and validation-deployment steps. Ignored when validation is disabled globally and for every branch. |
@@ -201,6 +209,7 @@ Both [setup-azdo.ps1](../../setup-azdo.ps1) and [setup-github.ps1](../../setup-g
 | `Console` | Switch | Off | Use the console menu instead of the browser setup. A remote shell without a local browser and unattended `-Commit`/`-PreviewOnly` runs already use the console. In Azure Cloud Shell, setup keeps the browser wizard and prints the port to expose through the **Web preview** menu; development containers forward the setup port and print the address to open. Pass `Console` to use the terminal in either environment. |
 | `Web` | Switch | Deprecated | Accepted so existing invocations keep working. Setup opens the browser setup by default; use `Console` to force the console menu. |
 | `TenantId` | String | Tenant returned by sign-in | Constrain setup's Microsoft sign-in to a tenant GUID or domain. Ignored by GitHub `-ApplyConfig`, which does not sign in to Azure. |
+| `UseDeviceAuthentication` | Switch | Off | Select device-code sign-in instead of opening a separate sign-in browser when setup needs interactive sign-in. Otherwise setup uses browser sign-in when available and device code on hosts without a usable browser. |
 | `ALM4DataverseRef` | String | Embedded release ref | Choose the shared code ref used during setup. Repository-source scripts resolve the local branch/commit, falling back to `stable`. |
 | `ApplyConfig` | Switch | Off | Select an existing repository and review then regenerate/publish caller files from its committed `alm-config.psd1`; skips settings editors and provider-resource provisioning. Branch, environment, solution, BUILD validation and OIDC changes are made only by editing and committing `alm-config.psd1`. Its external-resource plan is empty. Requires provider, repository, ref, and a non-empty branches map. |
 | `PreviewOnly` | Switch | Off | With `ApplyConfig`, show the setup summary and select individual changed files to preview without publishing or modifying files. The selected file diff is written without paging. Requires `ApplyConfig`. Supplying the headless parameters below makes the run unattended; the APPLY-CONFIG caller's preview option uses this. |
@@ -218,12 +227,12 @@ and print the address to open. A remote shell without a local browser and unatte
 `-Commit`/`-PreviewOnly` runs use the console automatically, and setup falls back to it
 if the browser page cannot start.
 
-`UseDeviceAuthentication` is still accepted so older invocations keep working, but it
-does not select the sign-in flow. Setup uses browser sign-in when the host can open a
-browser, and a device code when it cannot, such as in a Dev Container, SSH session or
-CI. A device code shows a verification URL and code to enter in a browser on any
-device; the token arrives over outbound polling. Cached silent sign-in is tried first,
-so an existing login does not prompt either way.
+Setup first tries cached silent sign-in. If it needs an interactive sign-in, it uses
+browser sign-in when available. Pass `UseDeviceAuthentication` to use a device code
+instead of opening a separate sign-in browser. Hosts without a usable browser, such
+as a Dev Container, SSH session or CI, use device code automatically. A device code
+shows a verification URL and code to enter in a browser on any device; the token
+arrives over outbound polling.
 
 Download a released script to review it and pass parameters. For example, after reviewing the downloaded GitHub setup script:
 
@@ -234,7 +243,7 @@ Download a released script to review it and pass parameters. For example, after 
 To regenerate files from configuration that has already been committed to the
 application repository, run `.\setup-github.ps1 -ApplyConfig` or
 `.\setup-azdo.ps1 -ApplyConfig`. The scripts require an existing repository and do not
-create or provision provider resources in this mode. Branches, environments, solutions,
+create provider resources in this mode. Branches, environments, solutions,
 BUILD validation and OIDC settings are not editable in this mode: change them in
 `alm-config.psd1`, commit it, then run the command again.
 

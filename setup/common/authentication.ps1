@@ -191,13 +191,14 @@ function Get-SetupAuthenticationMode {
     .SYNOPSIS
         Chooses browser or device-code sign-in for setup MSAL requests.
     .DESCRIPTION
-        MSAL opens the system browser on Windows and macOS. On Linux it starts a
-        launcher found on PATH and does not check that a browser appeared, so a
-        launcher alone cannot prove that sign-in is possible. Browser sign-in is
-        selected only for a graphical session, or for WSL where wslview opens the
-        Windows browser. Containers, SSH sessions and CI use device code, where
-        the user enters a code in a browser on any device and the token arrives
-        over outbound polling instead of a local redirect.
+        UseDeviceAuthentication selects device-code sign-in when an interactive
+        sign-in is needed. Otherwise setup uses browser sign-in on Windows and macOS.
+        On Linux it starts a launcher found on PATH and does not check that a browser
+        appeared, so a launcher alone cannot prove that sign-in is possible. Browser
+        sign-in is selected only for a graphical session, or for WSL where wslview
+        opens the Windows browser. Other hosts use device code, where the user enters
+        a code in a browser on any device and the token arrives over outbound polling
+        instead of a local redirect.
     .OUTPUTS
         System.String
         Interactive or DeviceCode.
@@ -205,6 +206,15 @@ function Get-SetupAuthenticationMode {
     [CmdletBinding()]
     [OutputType([string])]
     param()
+
+    $useDeviceAuthentication = Get-Variable `
+        -Name 'SetupUseDeviceAuthentication' `
+        -Scope Script `
+        -ValueOnly `
+        -ErrorAction SilentlyContinue
+    if ($useDeviceAuthentication) {
+        return 'DeviceCode'
+    }
 
     $platform = Get-SetupHostPlatform
 
@@ -1745,8 +1755,8 @@ function Read-SetupEntraIdApplicationCredential {
         $authTypePromptNotice = $null
         while ($null -eq $authTypeSelection) {
             $authTypeGuidance = @(
-                'Choose the authentication mode for the validated App Registration.',
-                'Methods that are not configured on the application are not offered.'
+                'Choose how pipelines sign in to Dataverse as this app registration (the deployment app).',
+                'Workload identity federation (WIF) is strongly recommended. Methods not set up on the application are not offered.'
             )
             if ($dimAuthTypeItems.Count -gt 0) {
                 $authTypeGuidance += 'Workload identity federation needs permission to manage credentials on this App Registration. Ask an Entra administrator or choose client-secret authentication.'
@@ -1754,10 +1764,20 @@ function Read-SetupEntraIdApplicationCredential {
             if ($authTypePromptNotice) {
                 $authTypeGuidance = @($authTypePromptNotice) + $authTypeGuidance
             }
+            $authTypeItemHelp = @{}
+            foreach ($authTypeItem in $authTypeItems) {
+                if ($authTypeItem.StartsWith($wifLabel)) {
+                    $authTypeItemHelp[$authTypeItem] = 'Recommended. No password to store, rotate or leak.'
+                }
+                elseif ($authTypeItem -eq $secretLabel) {
+                    $authTypeItemHelp[$authTypeItem] = 'Uses a password (client secret) that expires and must be stored safely. Choose this only if WIF is not possible.'
+                }
+            }
             $authTypeSelection = Select-FromMenu `
                 -Title 'Select authentication type' `
                 -Items $authTypeItems `
                 -DimItems $dimAuthTypeItems `
+                -ItemHelp $authTypeItemHelp `
                 -PromptGuidanceLines $authTypeGuidance `
                 -PromptGuidanceDocRelativePath $PromptGuidanceDocRelativePath `
                 -PromptGuidanceRef $PromptGuidanceRef

@@ -14,7 +14,10 @@ flowchart LR
     style B fill:#fff3e0
 ```
 
-The `BUILD` pipeline collates a numbered release by extracting and building the assets required to deploy from source control. This can then be used later to deploy to any number of environments using the exact same, unchanged assets. When configured, BUILD also deploys its generated artifacts to a Dataverse validation environment, exercising the deployment process before promotion. BUILD can additionally run PAC Solution Checker against packed solutions.
+The `BUILD` workflow or pipeline creates a numbered package from your repository. You can
+deploy that same package to multiple environments without rebuilding it. You can also
+configure BUILD to deploy the package to a validation environment or run PAC Solution
+Checker on the packed solutions.
 
 See the [Git tag catalog](../config/git-tags.md) for the source BUILD tag,
 solution content claims, deployment baseline pointers, and stable product
@@ -42,7 +45,7 @@ branches need distinct version lines. See
 
 ## Prerequisites And Outputs
 
-Run [EXPORT](exporting-changes.md) first if configured solution folders are not yet in source control. The `solutions` order must satisfy dependencies; configured asset paths must exist. Package-only BUILD does not require a Dataverse target, but Solution Checker and connected hooks need a suitable authenticated identity.
+Run [EXPORT](exporting-changes.md) first if configured solution folders are not yet in source control. The `solutions` order must satisfy dependencies; configured asset paths must exist. BUILD validates configured local Bicep and Terraform modules and resolves their required environment variables, so those variables must be available even when BUILD is package-only. Package-only BUILD does not require a Dataverse target, but Solution Checker and connected hooks need a suitable authenticated identity.
 
 | Platform | Build output | How DEPLOY selects it |
 | --- | --- | --- |
@@ -115,6 +118,18 @@ solutions using the configured deployment and upgrade behavior and runs
 configured deployment hooks. A failure to import, upgrade, or complete a hook
 fails the BUILD run.
 
+Before deploying either the baseline or candidate, BUILD copies the candidate to a
+separate publish directory. Published artifacts and checker reports come from that
+copy, not the deployment working directory, so Terraform state created during
+validation is not included. Failed builds can still publish partial diagnostics if
+the copy completed; interrupted or failed copies are not published. BUILD refuses
+to publish a staging tree containing symbolic links, Terraform state files, or
+`.terraform` directories rather than following or silently removing them. Inspect
+the staging inputs and remove sensitive files before retrying. This check does not
+detect secrets in arbitrary files; curate all configured assets and hook outputs.
+On self-hosted runners, protect and clean the working and temporary directories
+according to your retention policy: validation can leave local Terraform state there.
+
 Setup can configure one shared validation environment for generated
 BUILD pipelines/workflows, so builds from different branches deploy to that
 same environment. It is separate from each branch's `Dev-<branchname>`
@@ -166,7 +181,8 @@ a repository that predates the `branches` map:
   expiring Actions artifact.
 
 Setup asks for a baseline source deployment environment separately
-from the Dataverse validation target. It also offers a no-baseline choice.
+from the Dataverse validation target. It also offers a no-baseline choice and a typed
+fixed BUILD run ID, build number, or release tag.
 On initial use, the selected source may not yet have a successful deployment;
 the first BUILD then warns and deploys only the candidate. After a successful
 `DEPLOY` to the source, subsequent builds use that deployed version as the
@@ -248,7 +264,7 @@ What to do next:
 
 - Check the run result, enabled validation results, and reports before promoting.
 - GitHub DEPLOY prefers Release assets with Actions-artifact fallback; Azure DevOps DEPLOY uses the selected pipeline artifact. See [Deploying](deploying.md).
-- Failed GitHub builds may upload partial artifacts for diagnosis. Do not use them as successful release packages.
+- Failed builds may publish partial artifacts for diagnosis. Do not use them as successful release packages.
 
 ### Solution version collision guard
 

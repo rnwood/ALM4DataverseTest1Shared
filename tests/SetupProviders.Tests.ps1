@@ -619,6 +619,51 @@ Describe 'Provider mutation guards in <ScriptName>: <Helper>' -ForEach @(
     }
 }
 
+Describe 'Provider alm-config writers' {
+    BeforeAll {
+        foreach ($target in @(
+                @{ Source = 'setup-azdo.ps1'; Helper = 'Update-AlmConfigInWorkingTree' }
+                @{ Source = 'setup-github.ps1'; Helper = 'Update-AlmConfigInRepoClone' }
+            )) {
+            $ast = Get-SetupProviderAst -RepositoryRoot $repoRoot -EntryPoint $target.Source
+            $definition = $ast.Find({
+                    param($node)
+                    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $target.Helper
+                }, $false)
+            Set-Item -Path "Function:$($target.Helper)" -Value $definition.Body.GetScriptBlock()
+        }
+    }
+
+    It 'serializes the same dataJobs.maxParallel block for both providers' {
+        $settings = Get-SetupDataJobSettings -Config @{ dataJobs = @{ maxParallel = 5 } }
+        $outputs = @{}
+        foreach ($provider in @('azdo', 'github')) {
+            $root = Join-Path $TestDrive $provider
+            New-Item -ItemType Directory -Path $root -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $root 'alm-config.psd1') -Value @'
+@{
+    provider = 42
+    data = @()
+    dataJobs = @{
+        auditTrail = 'keep'
+    }
+}
+'@
+            if ($provider -eq 'azdo') {
+                Update-AlmConfigInWorkingTree -RepoRoot $root -BuildValidationEnabled $false -DataJobSettings $settings | Out-Null
+            }
+            else {
+                Update-AlmConfigInRepoClone -RepoRoot $root -BuildValidationEnabled $false -DataJobSettings $settings | Out-Null
+            }
+            $outputs[$provider] = Get-Content -LiteralPath (Join-Path $root 'alm-config.psd1') -Raw
+            $configuration = Import-PowerShellDataFile -LiteralPath (Join-Path $root 'alm-config.psd1')
+            $configuration.dataJobs.maxParallel | Should -Be 5
+            $configuration.dataJobs.auditTrail | Should -Be 'keep'
+        }
+        $outputs['azdo'] | Should -Be $outputs['github']
+    }
+}
+
 Describe 'GitHub credential writes: <Helper>' -ForEach @(
     @{ Helper = 'Set-GitHubEnvironmentSecret'; Settings = @{ Owner = 'owner'; Repo = 'repo'; EnvironmentName = 'TEST'; SecretName = 'CLIENT_SECRET'; SecretValue = "fake-secret`r`n" }; ExpectedValue = 'fake-secret' }
     @{ Helper = 'Set-GitHubRepoSecret'; Settings = @{ Owner = 'owner'; Repo = 'repo'; SecretName = 'CLIENT_SECRET'; SecretValue = "fake-secret`n" }; ExpectedValue = 'fake-secret' }
@@ -824,7 +869,7 @@ Describe 'GitHub API response handling' {
 Describe 'GitHub setup authentication and application repository context' {
     BeforeAll {
         $ast = Get-SetupProviderAst -RepositoryRoot $repoRoot -EntryPoint 'setup-github.ps1'
-        foreach ($name in @('Invoke-GitHubCliAuthenticationCommand', 'Get-GitHubCliScopeState', 'Initialize-GitHubCliWorkflowScope', 'Initialize-GitHubSetupAuthentication', 'Set-GitHubCloneCredentialHelper', 'Initialize-GitHubApplicationRepositoryContext')) {
+        foreach ($name in @('Invoke-GitHubCliAuthenticationCommand', 'Invoke-GitHubCliCapture', 'Get-GitHubCliScopeState', 'Initialize-GitHubCliWorkflowScope', 'Initialize-GitHubSetupAuthentication', 'Set-GitHubCloneCredentialHelper', 'Initialize-GitHubApplicationRepositoryContext')) {
             $definition = $ast.Find({
                 param($node)
                 $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -894,6 +939,18 @@ Describe 'GitHub setup authentication and application repository context' {
         $result.GitHubUserId | Should -Be 42
         $script:authenticationGhCalls.Count | Should -Be 4
         Should -Invoke Select-FromMenu -Times 1 -Exactly
+    }
+
+    It 'captures an unauthenticated GitHub CLI status without terminating under strict errors' {
+        Mock gh {
+            $global:LASTEXITCODE = 1
+            Write-Error 'You are not logged into any GitHub hosts.'
+        }
+
+        $result = Invoke-GitHubCliCapture -Arguments @('auth', 'status', '--hostname', 'github.com')
+
+        $result.ExitCode | Should -Be 1
+        ($result.Output -join ' ') | Should -Match 'not logged into any GitHub hosts'
     }
 
     It 'continues headless apply-config when a token cannot read the user profile' {
@@ -1396,7 +1453,7 @@ Describe 'Generated GitHub workflow files' {
         Assert-GeneratedWorkflowActionlint -Content $content
         $content | Should -Match 'uses: owner/shared/.github/actions/build@stable'
         $content | Should -Match 'alm4dataverse-export-build'
-        $content | Should -Match "shared-template-version: '2'"
+        $content | Should -Match "shared-template-version: '3'"
         # The run name has four placeholders; the fourth argument keeps GitHub's
         # format() from rejecting the workflow before any job starts.
         $buildNameLine = @($content -split "`n" | Where-Object { $_ -match '^\s+build-name:' }) | Select-Object -First 1
@@ -1480,10 +1537,10 @@ Describe 'Generated GitHub workflow files' {
         Assert-GeneratedWorkflowActionlint -Content $importContent
 
         $exportContent | Should -Match 'uses: owner/shared/.github/actions/export@stable'
-        $exportContent | Should -Match "shared-template-version: '2'"
+        $exportContent | Should -Match "shared-template-version: '3'"
         $exportContent | Should -Match 'WORKFLOW_DISPATCH_TOKEN'
         $importContent | Should -Match 'uses: owner/shared/.github/actions/import@stable'
-        $importContent | Should -Match "shared-template-version: '2'"
+        $importContent | Should -Match "shared-template-version: '3'"
         $importContent | Should -Not -Match 'WORKFLOW_DISPATCH_TOKEN'
 
         Update-ExportWorkflowInRepoClone -RepoRoot $workingRoot -SharedWorkflowRepository owner/shared -SharedWorkflowRef stable
@@ -1657,7 +1714,7 @@ Describe 'Generated Azure DevOps pipeline files' {
         Assert-GeneratedAzurePipelineSchema -Path (Join-Path $workingRoot 'pipelines/BUILD.yml')
         $content | Should -Match "buildEnvironmentName: 'Build''s'"
         $content | Should -Match ('useAlm4DataverseExtension: ' + $Enabled.ToString().ToLowerInvariant())
-        $content | Should -Match "sharedTemplateVersion: '2'"
+        $content | Should -Match "sharedTemplateVersion: '3'"
         $environments = @([pscustomobject]@{ ShortName = 'QA' }, [pscustomobject]@{ ShortName = 'PROD' })
         Update-DeployPipelineInWorkingTree -RepoRoot $workingRoot -Branch main -SharedRepositoryName shared -Environments $environments -UseAlm4DataverseExtension $Enabled | Should -BeTrue
         $deployContent = Get-Content (Join-Path $workingRoot 'pipelines/DEPLOY-main.yml') -Raw
@@ -1665,7 +1722,7 @@ Describe 'Generated Azure DevOps pipeline files' {
         Assert-GeneratedAzurePipelineSchema -Path (Join-Path $workingRoot 'pipelines/DEPLOY-main.yml')
         $deployContent | Should -Match 'environmentName: QA'
         $deployContent | Should -Match 'environmentName: PROD'
-        $deployContent | Should -Match "sharedTemplateVersion: '2'"
+        $deployContent | Should -Match "sharedTemplateVersion: '3'"
         @([regex]::Matches($deployContent, '(?m)^\s+environmentName:')).Count | Should -Be 2
         Update-DeployPipelineInWorkingTree -RepoRoot $workingRoot -Branch main -SharedRepositoryName shared -Environments $environments -UseAlm4DataverseExtension $Enabled | Should -BeFalse
     }

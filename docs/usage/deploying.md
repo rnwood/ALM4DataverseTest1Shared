@@ -114,6 +114,7 @@ separately with the same build identity.
   selected pipeline artifact.
 - **The name of the deployment job matches the release number.**
 - **Environment settings are read from the configuration associated with the environment** (Azure DevOps: variable group; GitHub Actions: GitHub environment values or repository variables, with optional environment prefixes; secrets are selected explicitly in `secrets-json`), matching with those required by each solution.
+- **Configured Bicep and Terraform modules are deployed after `preDeploy` and before solution staging.** BUILD validates local modules and packages their files; DEPLOY uses the locked Azure CLI, Bicep CLI and Terraform versions. A failed infrastructure deployment stops the release.
 - **Solutions are deployed if needed in the configured dependency order**:
   - If the solution is already present with the same version, the import is skipped.
   - If the solution is not currently present in the environment, the 'Import' method is used
@@ -124,8 +125,8 @@ separately with the same build identity.
   This stage is designed to let you run steps that need both the old and new components to be present. For instance, moving data from an old/obsolete column (which is no longer present in the solution version being upgraded to) and into a new column.
 - **Solutions that have a pending upgrade then have them applied in reverse dependency order**.
 - **Processes are assigned to the configured service-account user and activated.** Custom per-solution owner keys can select different users.
-- **Code apps are deployed with their solution changes, declarative [`data`](versioning-configuration-data.md) entries are upserted, then `postDeploy` hooks run.** By default, built files are patched into existing solution components before import; set `codeAppPublishMethod = 'pac'` to push with PAC after customizations are published. Code apps are configured per solution using the [`codeApps` setting](../config/alm-config.md#solutions).
-- **The caller records deployment success only after these steps complete.** Azure DevOps updates the environment pointer; GitHub updates the environment pointer in both promotion modes and writes a per-build success gate only in `manual-gate-tag` mode.
+- **Code apps are deployed with their solution changes, configured [`data`](versioning-configuration-data.md) records are created or updated, then `postDeploy` hooks run.** By default, built files are patched into existing solution components before import; set `codeAppPublishMethod = 'pac'` to push with PAC after customizations are published. Code apps are configured per solution using the [`codeApps` setting](../config/alm-config.md#solutions).
+- **The workflow or pipeline records deployment success only after these steps complete.** Azure DevOps updates the environment pointer; GitHub updates the environment pointer in both promotion modes and writes a per-build success gate only in `manual-gate-tag` mode.
 
 `preDeploy` runs before staging. The default is managed deployment; `deployUnmanaged`
 selects a solution's unmanaged package. IMPORT uses the same deployment script with a

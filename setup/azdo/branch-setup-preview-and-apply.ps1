@@ -159,7 +159,13 @@ function Get-AzDoSetupArtifactsPreview {
         [Parameter()][System.Collections.IDictionary]$ConfigurationSettings = @{},
         [Parameter()][AllowNull()][object]$SolutionData,
         [Parameter()][AllowNull()][array]$Data,
+        [Parameter()][AllowNull()]$DataJobSettings,
         [Parameter()][AllowNull()][System.Collections.IDictionary]$SolutionCheckerSettings,
+        [Parameter()][AllowNull()][pscustomobject]$AssetsAndHooks,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencies,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencyDefaults,
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$BuildExportTuning,
+        [Parameter()][AllowNull()][pscustomobject]$Modules,
         [Parameter()][switch]$ApplyConfig
     )
 
@@ -169,7 +175,8 @@ function Get-AzDoSetupArtifactsPreview {
         -Ref $SharedRepositoryRef `
         -BranchStates $BranchStates `
         -ProviderOptions $ProviderOptions `
-        -ConfigurationSettings $ConfigurationSettings
+        -ConfigurationSettings $ConfigurationSettings `
+        -ExistingConfiguration (Get-OptionalAlmConfigForSetup -ConfigPath (Join-Path $RepoRoot 'alm-config.psd1'))
     $buildValidationEnvironments = Get-AlmSetupBuildValidationEnvironmentMap -BranchStates $BranchStates
     $solutions = if ($SolutionData) { @($SolutionData.Solutions) } else { $null }
     $previewRelativePaths = @(
@@ -201,12 +208,18 @@ function Get-AzDoSetupArtifactsPreview {
             -UseAlm4DataverseExtension $UseAlm4DataverseExtension `
             -Solutions $solutions `
             -Data $Data `
+            -DataJobSettings $DataJobSettings `
+            -AssetsAndHooks $AssetsAndHooks `
             -DeploymentEnvironments @() `
             -DeployWorkflowBranchDefinitions $deployWorkflowBranchDefinitions `
             -BuildValidationEnabled ($buildValidationEnvironments.Count -gt 0) `
             -BuildValidationEnvironments $buildValidationEnvironments `
             -SetupSettings $settings `
             -SolutionCheckerSettings $SolutionCheckerSettings `
+            -RuntimeDependencies $RuntimeDependencies `
+            -RuntimeDependencyDefaults $RuntimeDependencyDefaults `
+            -BuildExportTuning $BuildExportTuning `
+            -Modules $Modules `
             -PreserveDeployBuildPipelineSource:$ApplyConfig
 
         $configPath = Join-Path $previewRoot 'alm-config.psd1'
@@ -229,7 +242,6 @@ function Get-AzDoSetupArtifactsPreview {
 }
 
 function Invoke-AzDoBranchAwareSetupApply {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'MainRepoWorkingRoot', Justification = 'Captured by the nested branch publication script block.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'MainRepo', Justification = 'Captured by the nested branch publication script block.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'DefaultBranch', Justification = 'Captured by the nested branch publication script block.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'AccessToken', Justification = 'Captured by the nested branch publication script block.')]
@@ -267,10 +279,49 @@ function Invoke-AzDoBranchAwareSetupApply {
         -Ref $SharedRepositoryRef `
         -BranchStates $branchStates `
         -ProviderOptions $ProviderOptions `
-        -ConfigurationSettings $ConfigurationSettings
+        -ConfigurationSettings $ConfigurationSettings `
+        -ExistingConfiguration (Get-OptionalAlmConfigForSetup -ConfigPath (Join-Path $MainRepoWorkingRoot 'alm-config.psd1'))
     $solutions = if ($WizardState.SolutionData) { @($WizardState.SolutionData.Solutions) } else { $null }
     $data = if ($WizardState.DataEntriesChanged) { @($WizardState.DataEntries) } else { $null }
+    $dataJobSettings = if ([bool](Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'DataJobSettingsChanged')) {
+        Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'DataJobSettings'
+    }
+    else {
+        $null
+    }
     $solutionCheckerSettings = if ($WizardState.SolutionCheckerSettingsConfigured) { $WizardState.SolutionCheckerSettings } else { $null }
+    $assetsAndHooks = if ($WizardState.AssetsAndHooksChanged) { $WizardState.AssetsAndHooks } else { $null }
+    $runtimeDependencyDefaults = Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'RuntimeDependencyDefaults'
+    $runtimeDependencies = if ([bool](Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'RuntimeDependenciesChanged')) {
+        Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'RuntimeDependencies'
+    }
+    else {
+        $null
+    }
+    # Validate the effective selection even when the user did not edit it: apply must not
+    # publish a hand-edited value that dependent jobs reject.
+    $runtimeDependencyConfiguration = Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'RuntimeDependencies'
+    if ($null -ne $runtimeDependencyConfiguration) {
+        [void](Assert-SetupRuntimeDependencyConfiguration -Configuration $runtimeDependencyConfiguration -Defaults $runtimeDependencyDefaults)
+    }
+    $moduleConfiguration = Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'Modules'
+    if ($null -ne $moduleConfiguration) {
+        $moduleIssues = @(Get-SetupModuleConfigurationIssue -Configuration $moduleConfiguration | Where-Object Severity -eq 'Error')
+        if ($moduleIssues.Count -gt 0) { throw "Module configuration is invalid: $($moduleIssues[0].Message)" }
+    }
+    $buildExportTuning = if ($WizardState.BuildExportTuningChanged) { $WizardState.BuildExportTuning } else { $null }
+    # Validate the effective selection even when the user did not edit it: apply must not
+    # publish a hand-edited value that BUILD, EXPORT or DEPLOY rejects.
+    if ($null -ne $WizardState.BuildExportTuning) {
+        [void](Test-SetupBuildExportTuningSettings -Settings $WizardState.BuildExportTuning)
+    }
+    if ($null -ne $assetsAndHooks) {
+        $dataPaths = @($WizardState.DataEntries | ForEach-Object { Get-SetupDataEntryPath -Entry $_ })
+        $assetAndHookErrors = @(Get-SetupDeploymentAssetAndHookIssue -RepositoryRoot $MainRepoWorkingRoot -Configuration $assetsAndHooks -DataPath $dataPaths | Where-Object { $_.Severity -eq 'Error' })
+        if ($assetAndHookErrors.Count -gt 0) {
+            throw "Assets and hooks have $($assetAndHookErrors.Count) error(s); fix them before applying: $($assetAndHookErrors[0].Message)"
+        }
+    }
     $publishResults = @()
     $publishPlan = Get-OptionalObjectPropertyValue -InputObject $WizardState -PropertyName 'PublishPlan'
     if ($null -eq $publishPlan) {
@@ -307,6 +358,8 @@ function Invoke-AzDoBranchAwareSetupApply {
                 -UseAlm4DataverseExtension $UseAlm4DataverseExtension `
                 -Solutions $solutions `
                 -Data $data `
+                -DataJobSettings $dataJobSettings `
+                -AssetsAndHooks $assetsAndHooks `
                 -DeploymentEnvironments @() `
                 -DeployWorkflowBranchDefinitions $deployWorkflowBranchDefinitions `
                 -BuildValidationEnabled $buildValidationEnabled `
@@ -314,6 +367,10 @@ function Invoke-AzDoBranchAwareSetupApply {
                 -BuildValidationEnvironments $buildValidationEnvironments `
                 -SetupSettings $setupSettings `
                 -SolutionCheckerSettings $solutionCheckerSettings `
+                -RuntimeDependencies $runtimeDependencies `
+                -RuntimeDependencyDefaults $runtimeDependencyDefaults `
+                -BuildExportTuning $buildExportTuning `
+                -Modules $(if ($WizardState.ModulesChanged) { $moduleConfiguration } else { $null }) `
                 -PreserveDeployBuildPipelineSource:$ApplyConfig
         }
 

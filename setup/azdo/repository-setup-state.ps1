@@ -147,21 +147,30 @@ function Get-DataverseSolutionsSelection {
 
 function Update-AlmConfigInWorkingTree {
     # Null Solutions preserves the list (discovery skipped); an empty array clears it.
-    # An empty array for Data clears it, while null preserves it. solutionCheck.enabled
-    # tracks BUILD validation unless SolutionCheckerSettings is supplied, in which case
-    # the reviewed global checker settings, including enabled, win. Returns whether any
-    # helper changed the file, or false under WhatIf; shared helpers preserve unrelated
+    # An empty array for Data clears it, while null preserves it. A non-null
+    # DataJobSettings writes dataJobs.maxParallel and removes a reset key while
+    # preserving other scheduler settings. solutionCheck.enabled tracks BUILD validation
+    # unless SolutionCheckerSettings is supplied, in which case the reviewed global
+    # checker settings, including enabled, win. A non-null RuntimeDependencies writes
+    # explicit versions and removes reset keys. BuildExportTuning writes changed build,
+    # export and deployment overrides and removes reset keys. Returns whether any helper
+    # changed the file, or false under WhatIf; shared helpers preserve unrelated
     # configuration.
     [CmdletBinding(SupportsShouldProcess = $true)]
     [OutputType([bool])]
     param(
         [Parameter()][AllowNull()][array]$Solutions,
         [Parameter()][AllowNull()][array]$Data,
+        [Parameter()][AllowNull()][pscustomobject]$AssetsAndHooks,
         [Parameter(Mandatory)][bool]$BuildValidationEnabled,
-        [Parameter()][AllowEmptyString()][string]$BuildValidationBaselineRelease = '',
         [Parameter(Mandatory)][string]$RepoRoot,
         [Parameter()][System.Collections.IDictionary]$SetupSettings,
-        [Parameter()][AllowNull()][System.Collections.IDictionary]$SolutionCheckerSettings
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$SolutionCheckerSettings,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencies,
+        [Parameter()][AllowNull()][pscustomobject]$RuntimeDependencyDefaults,
+        [Parameter()][AllowNull()]$DataJobSettings,
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$BuildExportTuning,
+        [Parameter()][AllowNull()][pscustomobject]$Modules
     )
 
     if (-not $PSCmdlet.ShouldProcess($RepoRoot, 'Update ALM configuration')) { return $false }
@@ -169,6 +178,7 @@ function Update-AlmConfigInWorkingTree {
     $configPath = Join-Path $RepoRoot 'alm-config.psd1'
     $templatePath = if ($script:SetupRepositoryRoot) { Join-Path $script:SetupRepositoryRoot 'copy-to-your-repo\alm-config.psd1' } else { $null }
     $solutionsChanged = $false
+    $dataJobsChanged = $false
     if ($null -ne $Solutions) {
         $solutionsChanged = Set-AlmConfigSolutionsInFile -ConfigPath $configPath -Solutions @($Solutions) -CreateIfMissing -TemplatePath $templatePath
     }
@@ -178,8 +188,29 @@ function Update-AlmConfigInWorkingTree {
     if ($null -ne $Data) {
         [void](Set-AlmConfigDataInFile -ConfigPath $configPath -Data @($Data) -CreateIfMissing -TemplatePath $templatePath)
     }
+    if ($null -ne $DataJobSettings) {
+        $dataJobsChanged = Set-AlmConfigDataJobSettingsInFile -ConfigPath $configPath -Settings $DataJobSettings -CreateIfMissing -TemplatePath $templatePath
+    }
+    if ($null -ne $AssetsAndHooks) {
+        [void](Set-AlmDeploymentAssetsAndHooksInFile -ConfigPath $configPath -Configuration $AssetsAndHooks -CreateIfMissing -TemplatePath $templatePath)
+    }
     if ($SetupSettings) {
         [void](Set-AlmConfigSetupSettingsInFile -ConfigPath $configPath -Settings $SetupSettings -CreateIfMissing -TemplatePath $templatePath)
+    }
+    if ($null -ne $RuntimeDependencies) {
+        [void](Set-AlmConfigRuntimeDependenciesInFile `
+                -ConfigPath $configPath `
+                -Configuration $RuntimeDependencies `
+                -Defaults $RuntimeDependencyDefaults `
+                -CreateIfMissing `
+                -TemplatePath $templatePath)
+    }
+    $tuningChanged = $false
+    if ($null -ne $BuildExportTuning) {
+        $tuningChanged = Set-AlmConfigBuildExportTuningInFile -ConfigPath $configPath -Settings $BuildExportTuning -CreateIfMissing -TemplatePath $templatePath
+    }
+    if ($null -ne $Modules) {
+        [void](Set-AlmConfigModulesInFile -ConfigPath $configPath -Configuration $Modules -CreateIfMissing -TemplatePath $templatePath)
     }
     # Apply the BUILD-validation default first, then let an explicitly reviewed
     # checker configuration replace the whole global block so its enabled value wins.
@@ -187,9 +218,7 @@ function Update-AlmConfigInWorkingTree {
     if ($null -ne $SolutionCheckerSettings) {
         $solutionCheckChanged = (Set-AlmConfigSolutionCheckerInFile -ConfigPath $configPath -Settings $SolutionCheckerSettings -CreateIfMissing -TemplatePath $templatePath) -or $solutionCheckChanged
     }
-    $effectiveBaselineRelease = if ($SetupSettings) { '' } else { $BuildValidationBaselineRelease }
-    $baselineChanged = Set-AlmConfigBuildValidationBaselineReleaseInFile -ConfigPath $configPath -BaselineRelease $effectiveBaselineRelease -CreateIfMissing -TemplatePath $templatePath
-    $changed = ($solutionsChanged -or $solutionCheckChanged -or $baselineChanged)
+    $changed = ($solutionsChanged -or $solutionCheckChanged -or $dataJobsChanged -or $tuningChanged)
 
     if ($changed) {
         Write-Host 'Updated alm-config.psd1 in the working tree.' -ForegroundColor Green
@@ -236,6 +265,7 @@ function Update-AzDoBuildPipelineInWorkingTree {
         $escapedSharedRepositoryRef = ([string]$SharedRepositoryRef).Replace("'", "''")
         $templateVersion = Get-AlmSharedTemplateVersion
         $validationEnvironmentsJson = ConvertTo-Json -InputObject $BuildValidationEnvironments -Depth 5 -Compress
+        $runnerJson = ConvertTo-Json -InputObject (Get-SetupEffectiveRunner -Provider azDO -Scope build -Configuration (Get-SetupActiveRunnerConfiguration)) -Depth 10 -Compress
 
         $secretVariableBlock = Get-AzDoCallerSecretVariableBlock -Path $buildPipelinePath
         if ($secretVariableBlock) { $secretVariableBlock = [Environment]::NewLine + $secretVariableBlock }
@@ -263,6 +293,7 @@ stages:
     useAlm4DataverseExtension: $extensionLiteral
     buildEnvironmentName: '$escapedBuildEnvironmentName'
     buildValidationEnvironments: $validationEnvironmentsJson
+    runner: $runnerJson
     sharedTemplateVersion: '$templateVersion'$secretVariableBlock
 "@
 
@@ -301,6 +332,7 @@ function Update-AzDoExportPipelineInWorkingTree {
     $extensionLiteral = if ($UseAlm4DataverseExtension) { 'true' } else { 'false' }
     $escapedSharedRepositoryRef = ([string]$SharedRepositoryRef).Replace("'", "''")
     $templateVersion = Get-AlmSharedTemplateVersion
+    $runnerJson = ConvertTo-Json -InputObject (Get-SetupEffectiveRunner -Provider azDO -Scope export -Configuration (Get-SetupActiveRunnerConfiguration)) -Depth 10 -Compress
 
     $secretVariableBlock = Get-AzDoCallerSecretVariableBlock -Path $exportPipelinePath
     if ($secretVariableBlock) { $secretVariableBlock = [Environment]::NewLine + $secretVariableBlock }
@@ -336,6 +368,7 @@ stages:
   parameters:
     commitMessage: `${{ parameters.commitMessage }}
     useAlm4DataverseExtension: $extensionLiteral
+    runner: $runnerJson
     sharedTemplateVersion: '$templateVersion'$secretVariableBlock
 "@
 
@@ -374,6 +407,7 @@ function Update-AzDoImportPipelineInWorkingTree {
     $extensionLiteral = if ($UseAlm4DataverseExtension) { 'true' } else { 'false' }
     $escapedSharedRepositoryRef = ([string]$SharedRepositoryRef).Replace("'", "''")
     $templateVersion = Get-AlmSharedTemplateVersion
+    $runnerJson = ConvertTo-Json -InputObject (Get-SetupEffectiveRunner -Provider azDO -Scope import -Configuration (Get-SetupActiveRunnerConfiguration)) -Depth 10 -Compress
 
     $secretVariableBlock = Get-AzDoCallerSecretVariableBlock -Path $importPipelinePath
     if ($secretVariableBlock) { $secretVariableBlock = [Environment]::NewLine + $secretVariableBlock }
@@ -403,6 +437,7 @@ stages:
 - template: pipelines/templates/import.yml@ALM4Dataverse
   parameters:
     useAlm4DataverseExtension: $extensionLiteral
+    runner: $runnerJson
     sharedTemplateVersion: '$templateVersion'$secretVariableBlock
 "@
 
@@ -923,6 +958,47 @@ function Get-AzDoLegacyConfigurationConversion {
     }
 }
 
+function Test-AzDoBranchRequiresPullRequest {
+    <#
+    .SYNOPSIS
+        Detects whether an Azure DevOps branch requires pull requests.
+    .DESCRIPTION
+        Looks for an enabled, blocking "Minimum number of reviewers" branch policy whose
+        scope covers the repository and branch. Returns $true when one exists, $false
+        when none does, and $null when the policies cannot be read.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool], [object])]
+    param(
+        [Parameter(Mandatory)][string]$OrganizationName,
+        [Parameter(Mandatory)][string]$ProjectName,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$RepositoryId,
+        [Parameter(Mandatory)][string]$Branch,
+        [Parameter(Mandatory)][string]$AccessToken
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RepositoryId)) { return $null }
+
+    $refName = "refs/heads/$(ConvertTo-NormalizedGitBranchName -Branch $Branch)"
+    $minimumReviewersPolicyType = 'fa4e907d-c16b-4a4c-9dfa-4906e5d171dd'
+    $uri = "https://dev.azure.com/$([Uri]::EscapeDataString($OrganizationName))/$([Uri]::EscapeDataString($ProjectName))/_apis/policy/configurations?repositoryId=$([Uri]::EscapeDataString($RepositoryId))&refName=$([Uri]::EscapeDataString($refName))&api-version=7.1"
+    try {
+        $response = Invoke-RestMethod -Uri $uri -Method Get -Headers @{ Authorization = "Bearer $AccessToken" }
+        foreach ($policy in @(Get-OptionalObjectPropertyValue -InputObject $response -PropertyName 'value')) {
+            $policyType = Get-OptionalObjectPropertyValue -InputObject $policy -PropertyName 'type'
+            if ([string](Get-OptionalObjectPropertyValue -InputObject $policyType -PropertyName 'id') -ne $minimumReviewersPolicyType) { continue }
+            if (-not [bool](Get-OptionalObjectPropertyValue -InputObject $policy -PropertyName 'isEnabled')) { continue }
+            if (-not [bool](Get-OptionalObjectPropertyValue -InputObject $policy -PropertyName 'isBlocking')) { continue }
+            return $true
+        }
+        return $false
+    }
+    catch {
+        Write-SetupDebug -Message "Could not read branch policies for '$ProjectName' branch '$Branch': $($_.Exception.Message)"
+        return $null
+    }
+}
+
 function Get-AzDoRepositoryExistingSetupState {
     <#
     .SYNOPSIS
@@ -953,7 +1029,21 @@ function Get-AzDoRepositoryExistingSetupState {
     }
 
     $legacyConfigurationConversion = [pscustomobject]@{ Status = 'NotRequired'; BranchNames = @(); ErrorMessage = '' }
+    $repositoryHasCommittedHead = $true
     $needsLegacyConversion = -not $SkipProviderState -and (-not $existingConfiguration.Contains('branches') -or ($existingConfiguration.branches -is [System.Collections.IDictionary] -and $existingConfiguration.branches.Count -eq 0))
+    if ($needsLegacyConversion) {
+        $isGitWorkingTree = @(& git -C $RepoRoot rev-parse --is-inside-work-tree 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $isGitWorkingTree -notcontains 'true') {
+            throw 'Could not verify the Git working tree before reading legacy Azure DevOps setup state.'
+        }
+
+        # An empty repository has no legacy pipelines to convert; avoid a project-wide
+        # pipeline scan until the application repository has its first commit.
+        $null = & git -C $RepoRoot rev-parse --verify HEAD 2>$null
+        $repositoryHasCommittedHead = $LASTEXITCODE -eq 0
+        $needsLegacyConversion = $repositoryHasCommittedHead
+    }
+
     if ($needsLegacyConversion) {
         $legacyBaselineRelease = [string](Get-OptionalObjectPropertyValue -InputObject (Get-OptionalObjectPropertyValue -InputObject $existingConfiguration -PropertyName 'buildValidation') -PropertyName 'baselineRelease')
         $legacyConfigurationConversion = Get-AzDoLegacyConfigurationConversion -RepoRoot $RepoRoot -ProjectName $ProjectName -DefaultBranch $DefaultBranch -TenantId $TenantId -RepositoryId $RepositoryId -LegacyBaselineRelease $legacyBaselineRelease
@@ -1082,6 +1172,7 @@ function Get-AzDoRepositoryExistingSetupState {
             ExistingBuildValidationEnvironment = $(if ($defaultBranchState) { $defaultBranchState.ExistingBuildValidationEnvironment } else { $null })
             ExistingConfiguration = $existingConfiguration
             LegacyConfigurationConversion = $legacyConfigurationConversion
+            RepositoryHasCommittedHead = [bool]$repositoryHasCommittedHead
         }
     }
 
@@ -1092,5 +1183,6 @@ function Get-AzDoRepositoryExistingSetupState {
         ExistingBuildValidationEnvironment = $null
         ExistingConfiguration = $existingConfiguration
         LegacyConfigurationConversion = $legacyConfigurationConversion
+        RepositoryHasCommittedHead = [bool]$repositoryHasCommittedHead
     }
 }

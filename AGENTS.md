@@ -27,6 +27,13 @@ Application repositories receive the files in `copy-to-your-repo/`, whose
   instruction when a newer helper is missing.
 - Never put credentials, tokens or real tenant, environment or user identifiers in
   source, tests or examples.
+- **Configuration format changes require guided setup exposure.** A new, renamed or
+  removed `alm-config.psd1` key is not complete until setup can read, validate and
+  write it. Update the runtime reader, the template, a setup editor, the ownership
+  classification, both provider flows, the configuration reference and the focused
+  setup guide in the same change. When a key stays manual on purpose, classify it as
+  preserved in setup and explain why in the docs. See
+  [configuration format changes](docs/maintainers.md#configuration-format-changes).
 
 ## Checks
 
@@ -48,9 +55,26 @@ files. See [local checks](docs/maintainers.md#local-checks) and
 
 ## Documentation
 
-Keep end-user guides task-focused and put exhaustive detail in the `docs/config`
-references; link rather than repeat facts. Preserve existing documentation file paths,
-because setup output and application `AGENTS.md` files link to them.
+Write all documentation in clear, friendly language for its intended reader. Explain
+necessary technical terms on first use and prefer familiar words to internal jargon.
+Keep guides task-focused and put exhaustive detail in the `docs/config` references;
+link rather than repeat facts. Preserve existing documentation file paths, because
+setup output and application `AGENTS.md` files link to them.
+
+Keep [Automated Setup](docs/setup/automated-setup.md) focused on the basic first-run
+journey for both providers. The quickstarts take readers through the first deployment.
+Link optional and advanced choices to the focused guides in `docs/setup/`, or configuration
+references instead of adding detailed prompt catalogs to the main guide. Keep important
+prerequisites, security warnings, side effects, and recovery information easy to find.
+Use expandable sections for optional detail when helpful, but do not hide essential steps
+or safety warnings inside them.
+
+Maintain a generated screenshot for every guided setup step, whether or not it appears
+in a guide. Add capture scenes for new steps and update affected scenes and screenshots
+when setup changes. Include screenshots in documentation selectively: show a meaningful
+decision or orientation point, not every prompt, provider variation, or error. Prefer
+one representative image and clear text when screens are similar. Tests may verify
+capture coverage, but must not require every generated screenshot to appear in the docs.
 
 Add only breaking changes that force action when upgrading to
 [upgrade notes](docs/usage/upgrade-notes.md). Group entries under the version that
@@ -61,26 +85,25 @@ UX changes, and fixes whose only action is updating the ref in the release notes
 not restate values that live in `alm-config-defaults.psd1`.
 
 When a change affects guided setup steps, prompts, navigation, previews, or generated
-artifacts, update the affected step-by-step guide in the same change:
-[Automated Setup](docs/setup/automated-setup.md). Keep every user-visible step
-documented. Capture screenshots from the current setup implementation; never use
-illustrative, reconstructed, or mock screenshots. For text-only output, include
-verbatim output captured from the current setup helpers or preview generators rather
-than hand-authored approximations. Use reserved example values and exclude credentials
-and real tenant, environment, or user identifiers.
+artifacts, update the relevant setup guide or linked focused guide in the same change.
+Keep every user-visible step documented across those guides without putting every detail
+in the basic guide. Update [Automated Setup](docs/setup/automated-setup.md) when its
+first-run instructions or links are affected.
+
+Capture screenshots from the current setup implementation; never use illustrative,
+reconstructed, or mock screenshots. Remove a screenshot's documentation reference if
+it no longer adds useful guidance, but keep the generated screenshot set complete. For
+text-only output, include verbatim output captured from the current setup helpers or
+preview generators rather than hand-authored approximations. Use reserved example values
+and exclude credentials and real tenant, environment, or user identifiers.
 Regenerate the full screenshot set with
 `pwsh -NoLogo -NoProfile -File ./tools/SetupScreenshotCapture/Capture-SetupScreenshots.ps1`;
 use `-Scene <name>` for one image and `-ListScenes` to list scene names. This
 tool runs the real setup helpers, starts the real loopback browser setup, and
 captures the page with a pinned Playwright Chromium build. It requires PowerShell
 7.6/.NET 10 or newer, Node.js with npm, and NuGet access on first use; the first
-browser capture downloads the pinned Playwright browser. A full run also requires
-ffmpeg with drawtext and fontconfig support and regenerates the interactive
-`setup-walkthrough.gif` embedded in the README from the same browser screens. The
-GIF holds setup checkpoints for six seconds and uses a semi-transparent caption
-footer below a raised green divider.
-Use `-SkipAnimation` for a full PNG-only capture, a `-Scene` run for one PNG, and
-`-Console` to capture the console setup instead. Do not add `.cs` or `.csproj`
+browser capture downloads the pinned Playwright browser.
+Pass `-Console` to capture the console setup instead. Do not add `.cs` or `.csproj`
 files to the screenshot workflow.
 
 ## Comments and Help

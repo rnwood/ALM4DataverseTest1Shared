@@ -33,7 +33,8 @@
     # tag, or commit SHA. Setup also uses this ref when it clones templates.
     ref = ''
 
-    # GitHub-only options; ignored when provider = 'azDO'.
+    # GitHub-only options; ignored when provider = 'azDO'. Guided setup edits them in
+    # the GitHub deployment strategy step; -ApplyConfig reads the committed values.
 
     # Store environment values in GitHub environments and run deployment jobs in
     # those environments. Set $false to store non-sensitive values as repository
@@ -66,6 +67,48 @@
     # to use the Power Platform Build Tools Set Connection Variables task; that mode
     # supports client-secret connections only and never offers WIF.
     azDOUseAlm4DataverseExtension = $true
+
+    # Optional provider-specific job runner settings. Each provider has a default
+    # used by every job, with optional per-job overrides. Supported job scopes are
+    # build, export, import and deployment. Omit runner to retain
+    # the current hosted-runner defaults.
+    #
+    # GitHub uses runsOn labels and an optional job container. Azure DevOps uses a
+    # hosted vmImage or a self-hosted pool name with optional demands, plus an
+    # optional job container image.
+    #
+    # runner = @{
+    #     GitHub = @{
+    #         default = @{
+    #             runsOn = @('ubuntu-latest')
+    #         }
+    #         jobs = @{
+    #             deployment = @{
+    #                 runsOn = @('self-hosted', 'linux', 'x64', 'dataverse-deployment')
+    #             }
+    #             build = @{
+    #                 container = @{
+    #                     image = 'ghcr.io/contoso/dataverse-build:2026.01'
+    #                 }
+    #             }
+    #         }
+    #     }
+    #     azDO = @{
+    #         default = @{
+    #             pool = @{
+    #                 vmImage = 'ubuntu-latest'
+    #             }
+    #         }
+    #         jobs = @{
+    #             deployment = @{
+    #                 pool = @{
+    #                     name = 'Contoso-Production'
+    #                     demands = @('Agent.OS -equals Linux')
+    #                 }
+    #             }
+    #         }
+    #     }
+    # }
 
     # Per-branch environments, keyed by the exact application branch name. Quote keys
     # that contain '/'. Environment names must match credentials configured in the
@@ -441,6 +484,24 @@
         # @{ tableName = 'contoso_category' }
     )
 
+    # Optional Bicep/Terraform modules deployed automatically after preDeploy.
+    # Each item must set type, a repository path, and an explicit scope.
+    # modules = @(
+    #     @{
+    #         type = 'bicep'
+    #         path = 'infrastructure/main.bicep'
+    #         scope = @{
+    #             type = 'resourceGroup'
+    #             subscriptionId = 'AZURE_SUBSCRIPTION_ID'
+    #             resourceGroup = 'AZURE_RESOURCE_GROUP'
+    #         }
+    #         parameters = @{
+    #             location = @{ env = 'AZURE_LOCATION'; optional = $true }
+    #         }
+    #     }
+    # )
+    modules = @()
+
     # Configuration data job scheduling. Defaults are defined in
     # alm-config-defaults.psd1.
     dataJobs = @{
@@ -566,6 +627,13 @@
     # and later dependency installs use that locked value.
     # pacCliVersion = '2.13.1'
 
+    # Infrastructure CLI versions used by hooks and module deployment tooling.
+    # Omitted values inherit the shared defaults. BUILD records resolved versions
+    # in scriptDependencies.lock.json.
+    # azureCliVersion = '2.77.0'
+    # bicepCliVersion = '0.37.4'
+    # terraformCliVersion = '1.13.3'
+
     # Client-side timeout in seconds for each solution import. Omitted uses the
     # shared default in alm-config-defaults.psd1. Increase this value when large
     # solutions time out. The CI job timeout still applies, and a timed-out client
@@ -576,7 +644,8 @@
     # Legacy BUILD validation baseline. Set baselines per branch with
     # branches.<branch>.buildValidation.baselineRelease instead. This value is a
     # fallback for branches whose entry has no baselineRelease key; setup may migrate
-    # it into branch settings for repositories that predate the branches map.
+    # it into branch settings for repositories that predate the branches map. The
+    # guided Advanced step edits this fallback, and apply never resets it.
     buildValidation = @{
         # Accepted values:
         # - '': deploy only the candidate build; no baseline.

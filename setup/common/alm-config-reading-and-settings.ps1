@@ -10,10 +10,36 @@ function Get-AlmConfigForSetup {
     }
 
     try {
-        return (Import-PowerShellDataFile -LiteralPath $ConfigPath)
+        return (Import-PowerShellDataFile -LiteralPath $ConfigPath -ErrorAction Stop)
     }
     catch {
         throw "Could not import ALM setup configuration '$ConfigPath': $($_.Exception.Message)"
+    }
+}
+
+function Get-OptionalAlmConfigForSetup {
+    <#
+    .SYNOPSIS
+        Reads an existing configuration for artifact generation without blocking on parse errors.
+    .DESCRIPTION
+        Preview can run against a scaffold, and setup can regenerate a configuration
+        that does not parse yet. An unreadable file is treated as empty so generation
+        can replace it; unknown-key preservation applies only when the file parses.
+    .PARAMETER ConfigPath
+        Path to the existing alm-config.psd1 file.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)][string]$ConfigPath
+    )
+
+    try {
+        return Get-AlmConfigForSetup -ConfigPath $ConfigPath
+    }
+    catch {
+        Write-Verbose "Ignoring unreadable configuration '$ConfigPath' while generating setup artifacts: $($_.Exception.Message)"
+        return @{}
     }
 }
 
@@ -39,7 +65,7 @@ function ConvertFrom-AlmConfigContentForSetup {
     $temporaryPath = Join-Path ([System.IO.Path]::GetTempPath()) ("alm-config-setup-" + [guid]::NewGuid().ToString('n') + '.psd1')
     try {
         Set-Content -LiteralPath $temporaryPath -Value $ConfigContent -NoNewline
-        $configuration = Import-PowerShellDataFile -LiteralPath $temporaryPath
+        $configuration = Import-PowerShellDataFile -LiteralPath $temporaryPath -ErrorAction Stop
         if ($configuration -isnot [System.Collections.IDictionary]) {
             throw 'The root value must be a hashtable.'
         }
@@ -53,6 +79,56 @@ function ConvertFrom-AlmConfigContentForSetup {
             Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction Stop
         }
     }
+}
+
+function ConvertFrom-AlmSetupPowerShellDataValue {
+    <#
+    .SYNOPSIS
+        Parses one typed PowerShell data value without executing it.
+    .DESCRIPTION
+        Wraps the text in a temporary alm-config.psd1-shaped file so
+        Import-PowerShellDataFile supplies hashtables, arrays, scriptblocks, Booleans
+        and numbers. Scriptblocks are returned as data and are never invoked. Invalid
+        text throws with setup context.
+    .PARAMETER Text
+        PowerShell data expression, for example '$true', '@(1, 2)', or '{ param() 1 }'.
+    .OUTPUTS
+        The parsed value, or $null for blank input.
+    #>
+    [CmdletBinding()]
+    [OutputType([object], [object[]])]
+    param([Parameter()][AllowEmptyString()][string]$Text = '')
+
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $parsed = ConvertFrom-AlmConfigContentForSetup -ConfigContent "@{ value = $Text }"
+    # The unary comma keeps a single-element array as an array when PowerShell
+    # enumerates the function output.
+    return , $parsed.value
+}
+
+function Format-AlmSetupPowerShellDataValue {
+    <#
+    .SYNOPSIS
+        Formats an imported configuration value for a prompt or menu row.
+    .DESCRIPTION
+        Scriptblocks render as their data-file source rather than their bare body so a
+        reviewer sees the braces. Arrays and maps render as data literals; scalars use
+        their text form.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter()][AllowNull()][object]$Value)
+
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [scriptblock]) {
+        $text = $Value.ToString().Trim()
+        if ($text.StartsWith('{') -and $text.EndsWith('}')) { return $text }
+        return "{$text}"
+    }
+    if ($Value -is [System.Collections.IDictionary] -or ($Value -is [System.Collections.IList] -and $Value -isnot [string])) {
+        return ConvertTo-SetupPowerShellDataLiteral -Value $Value
+    }
+    return [string]$Value
 }
 
 function ConvertTo-AlmLegacyBranchConfiguration {
@@ -231,7 +307,10 @@ function Get-AlmSetupConfiguration {
         is used just when the caller omits that property, so a saved decision to have no
         DEV environment is preserved.
         Disabled BUILD validation is written explicitly to prevent legacy global
-        selectors from being inherited by that branch.
+        selectors from being inherited by that branch. Unknown properties on an
+        existing branch entry and inside its buildValidation block are copied into the
+        generated entry, so a later setup write does not drop supported settings that
+        the guided editors do not own.
     #>
     [CmdletBinding()]
     [OutputType([System.Collections.Specialized.OrderedDictionary])]
@@ -241,7 +320,9 @@ function Get-AlmSetupConfiguration {
         [Parameter(Mandatory)][string]$Ref,
         [Parameter(Mandatory)][array]$BranchStates,
         [Parameter()][System.Collections.IDictionary]$ProviderOptions = @{},
-        [Parameter()][System.Collections.IDictionary]$ConfigurationSettings = @{}
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$RunnerConfiguration,
+        [Parameter()][System.Collections.IDictionary]$ConfigurationSettings = @{},
+        [Parameter()][AllowNull()][System.Collections.IDictionary]$ExistingConfiguration
     )
 
     $settings = [ordered]@{
@@ -251,6 +332,17 @@ function Get-AlmSetupConfiguration {
     }
     foreach ($option in $ProviderOptions.GetEnumerator()) {
         $settings[[string]$option.Key] = $option.Value
+    }
+    if ($PSBoundParameters.ContainsKey('RunnerConfiguration')) {
+        [void](Assert-SetupRunnerConfiguration -Configuration $RunnerConfiguration)
+        $settings.runner = $RunnerConfiguration
+    }
+    elseif ($ProviderOptions.Contains('runner')) {
+        [void](Assert-SetupRunnerConfiguration -Configuration $ProviderOptions.runner)
+        $settings.runner = $ProviderOptions.runner
+    }
+    elseif ($null -ne $ExistingConfiguration -and $ExistingConfiguration.Contains('runner')) {
+        $settings.runner = Get-SetupRunnerConfiguration -Configuration $ExistingConfiguration
     }
     foreach ($settingMap in $ConfigurationSettings.GetEnumerator()) {
         $settings[[string]$settingMap.Key] = $settingMap.Value
@@ -281,14 +373,40 @@ function Get-AlmSetupConfiguration {
             throw "BUILD validation for branch '$branchName' is enabled but has no environment name."
         }
 
-        $branches[$branchName] = [ordered]@{
+        $branchEntry = [ordered]@{
             developmentEnvironment = $developmentEnvironmentName
             deploymentEnvironments = $deploymentEnvironmentNames
-            buildValidation = [ordered]@{
+            buildValidation        = [ordered]@{
                 environmentName = $(if ($buildValidationEnabled) { $buildEnvironmentName } else { '' })
                 baselineRelease = $(if ($buildValidationEnabled) { [string](Get-OptionalObjectPropertyValue -InputObject $branchState -PropertyName 'BuildValidationBaselineRelease') } else { '' })
             }
         }
+
+        $existingBranch = $null
+        if ($null -ne $ExistingConfiguration -and
+            $ExistingConfiguration.Contains('branches') -and
+            $ExistingConfiguration.branches -is [System.Collections.IDictionary]) {
+            foreach ($existingBranchName in $ExistingConfiguration.branches.Keys) {
+                if ([string]$existingBranchName -ieq $branchName) {
+                    $existingBranch = $ExistingConfiguration.branches[$existingBranchName]
+                    break
+                }
+            }
+        }
+        if ($existingBranch -is [System.Collections.IDictionary]) {
+            foreach ($existingProperty in @($existingBranch.Keys)) {
+                if ([string]$existingProperty -in @('developmentEnvironment', 'deploymentEnvironments', 'buildValidation')) { continue }
+                $branchEntry[[string]$existingProperty] = $existingBranch[$existingProperty]
+            }
+            if ($existingBranch.Contains('buildValidation') -and $existingBranch.buildValidation -is [System.Collections.IDictionary]) {
+                foreach ($existingProperty in @($existingBranch.buildValidation.Keys)) {
+                    if ([string]$existingProperty -in @('environmentName', 'baselineRelease')) { continue }
+                    $branchEntry.buildValidation[[string]$existingProperty] = $existingBranch.buildValidation[$existingProperty]
+                }
+            }
+        }
+
+        $branches[$branchName] = $branchEntry
     }
     $settings.branches = $branches
     return $settings
@@ -301,17 +419,23 @@ function Set-AlmConfigSetupSettingsInFile {
     .PARAMETER Settings
         A hashtable of provider, repository, ref, provider options and branch settings.
         Values must be PowerShell data types; scriptblocks and arbitrary objects fail.
+    .PARAMETER RemoveSetting
+        Root setting names to delete so an omitted value can inherit a shared default.
+        A name cannot appear in both Settings and RemoveSetting. Missing names are
+        ignored, and an attached trailing comment and line ending are removed with the
+        entry.
     .DESCRIPTION
-        Replaces only the selected root values or inserts missing keys. Existing
-        comments and unrelated configuration remain untouched. Missing files require
-        CreateIfMissing. Parse, shape and unsupported-value errors throw; writes are
-        not transactional. Returns whether the file text changed.
+        Replaces only the selected root values, inserts missing keys or removes selected
+        keys. Existing comments and unrelated configuration remain untouched. Missing
+        files require CreateIfMissing. Parse, shape and unsupported-value errors throw;
+        writes are not transactional. Returns whether the file text changed.
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     [OutputType([bool])]
     param(
         [Parameter(Mandatory)][string]$ConfigPath,
         [Parameter(Mandatory)][System.Collections.IDictionary]$Settings,
+        [Parameter()][AllowEmptyCollection()][string[]]$RemoveSetting = @(),
         [Parameter()][switch]$CreateIfMissing,
         [Parameter()][string]$TemplatePath
     )
@@ -358,7 +482,9 @@ function Set-AlmConfigSetupSettingsInFile {
             throw 'ALM setup setting names cannot be empty.'
         }
 
-        $serializedValue = ConvertTo-SetupPowerShellDataLiteral -Value $setting.Value
+        # Root entries are indented four spaces, so nested maps and arrays must use the
+        # same base indentation instead of starting every continuation line at column zero.
+        $serializedValue = ConvertTo-SetupPowerShellDataLiteral -Value $setting.Value -Indent 4
         $settingEntry = $rootHashtable.KeyValuePairs | Where-Object {
             $keyText = $_.Item1.Extent.Text.Trim()
             $keyText.Trim("'").Trim('"') -ieq $keyName
@@ -373,8 +499,68 @@ function Set-AlmConfigSetupSettingsInFile {
             }
         }
         else {
-            $escapedKey = $keyName.Replace("'", "''")
-            $insertions += "    '$escapedKey' = $serializedValue"
+            # Match the generated template: simple names stay unquoted and only names
+            # that would not parse as bare keys are quoted.
+            $keyText = if ($keyName -match '^[A-Za-z_][A-Za-z0-9_]*$') { $keyName } else { "'" + $keyName.Replace("'", "''") + "'" }
+            $insertions += "    $keyText = $serializedValue"
+        }
+    }
+
+    foreach ($removeKeyName in @($RemoveSetting)) {
+        if ([string]::IsNullOrWhiteSpace($removeKeyName)) {
+            continue
+        }
+        if ($Settings.Contains($removeKeyName)) {
+            throw "ALM setup setting '$removeKeyName' cannot be written and removed in one update."
+        }
+
+        $settingEntry = $rootHashtable.KeyValuePairs | Where-Object {
+            $keyText = $_.Item1.Extent.Text.Trim()
+            $keyText.Trim("'").Trim('"') -ieq $removeKeyName
+        } | Select-Object -First 1
+        if (-not $settingEntry) {
+            continue
+        }
+
+        # Include the entry's indentation and line ending so removing a key does not
+        # leave a blank line or trailing spaces behind. A comment on the same line
+        # belongs to the removed value.
+        $removalStart = $settingEntry.Item1.Extent.StartOffset
+        $lineStart = 0
+        $previousLineEnd = $configContent.LastIndexOf("`n", [Math]::Max(0, $removalStart - 1))
+        if ($previousLineEnd -ge 0) {
+            $lineStart = $previousLineEnd + 1
+        }
+        $prefixText = $configContent.Substring($lineStart, $removalStart - $lineStart)
+        if ($prefixText -match '^[ \t]*$') {
+            $removalStart = $lineStart
+        }
+
+        $removalEnd = $settingEntry.Item2.Extent.EndOffset
+        while ($removalEnd -lt $configContent.Length -and ($configContent[$removalEnd] -eq ' ' -or $configContent[$removalEnd] -eq "`t")) {
+            $removalEnd++
+        }
+        if ($removalEnd -lt $configContent.Length -and $configContent[$removalEnd] -eq '#') {
+            $commentEnd = $configContent.IndexOf("`n", $removalEnd)
+            $removalEnd = if ($commentEnd -lt 0) { $configContent.Length } else { $commentEnd }
+        }
+        if ($removalEnd -lt $configContent.Length -and ($configContent[$removalEnd] -eq ',' -or $configContent[$removalEnd] -eq ';')) {
+            $removalEnd++
+        }
+        while ($removalEnd -lt $configContent.Length -and ($configContent[$removalEnd] -eq ' ' -or $configContent[$removalEnd] -eq "`t")) {
+            $removalEnd++
+        }
+        if ($removalEnd -lt $configContent.Length -and $configContent[$removalEnd] -eq "`r") {
+            $removalEnd++
+        }
+        if ($removalEnd -lt $configContent.Length -and $configContent[$removalEnd] -eq "`n") {
+            $removalEnd++
+        }
+
+        $replacements += [pscustomobject]@{
+            StartOffset = $removalStart
+            EndOffset   = $removalEnd
+            Value       = ''
         }
     }
 

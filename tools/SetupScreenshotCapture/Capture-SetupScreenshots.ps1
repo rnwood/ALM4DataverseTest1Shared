@@ -1,13 +1,10 @@
 ﻿<#
 .SYNOPSIS
-    Captures the current setup helper screens as PNGs and an interactive walkthrough GIF.
+    Captures the current setup helper screens as PNGs.
 .PARAMETER Scene
-    Captures one named scene instead of the full screenshot set. A single scene does
-    not generate the walkthrough GIF.
+    Captures one named scene instead of the full screenshot set.
 .PARAMETER ListScenes
     Lists available scene names without loading capture dependencies.
-.PARAMETER SkipAnimation
-    Captures the full PNG set without generating the walkthrough GIF.
 .PARAMETER Console
     Captures the console setup UI in a terminal instead of the browser setup. The
     browser capture is the default because setup opens it by default. Console images
@@ -22,15 +19,10 @@
     Runs the real setup helper functions and captures the rendered browser setup
     under docs/setup/screenshots. Each scene starts the real loopback setup host with
     the helper calls that produce the documented prompt, and a pinned Playwright
-    Chromium renders it. The walkthrough drives the same page through real setup
-    inputs, then creates setup-walkthrough.gif. Checkpoints stay on screen for six
-    seconds, and typed text appears one character at a time. Captions sit over a
-    semi-transparent white footer beneath a raised green divider. The tool downloads
-    its pinned NuGet packages and Playwright browser on first use. It requires
-    PowerShell 7.6 or newer on .NET 10 or newer, Node.js with npm, and a platform
-    monospaced font: Consolas on Windows, Noto Sans Mono on Linux, or Menlo on macOS.
-    Full captures require ffmpeg with drawtext and fontconfig support; use
-    -SkipAnimation for PNG-only captures. Console captures keep the PTY-backed
+    Chromium renders it. The tool downloads its pinned NuGet packages and Playwright
+    browser on first use. It requires PowerShell 7.6 or newer on .NET 10 or newer,
+    Node.js with npm, and a platform monospaced font: Consolas on Windows,
+    Noto Sans Mono on Linux, or Menlo on macOS. Console captures keep the PTY-backed
     Terminal.Avalonia path and need no Node.js.
 .NOTES
     Provider API calls are stubbed and all displayed values are reserved examples.
@@ -40,7 +32,6 @@
 param(
     [Parameter()][string]$Scene,
     [Parameter()][switch]$ListScenes,
-    [Parameter()][switch]$SkipAnimation,
     [Parameter()][switch]$Console,
     [Parameter()][switch]$FullHeight,
     [Parameter()][string]$OutputDirectory
@@ -60,15 +51,6 @@ $script:CaptureConsolePreflightRows = 300
 $script:CaptureConsoleHeightMarginRows = 5
 $script:CaptureScreenshotRelativePath = 'docs/setup/screenshots'
 $script:CaptureConsoleScreenshotRelativePath = 'docs/setup/screenshots/console'
-$script:CaptureWalkthroughRelativePath = 'docs/setup/screenshots/setup-walkthrough.gif'
-$script:CaptureWalkthroughWidth = 1200
-$script:CaptureWalkthroughHeight = 880
-$script:CaptureWalkthroughContentWidth = 1160
-$script:CaptureWalkthroughContentHeight = 720
-$script:CaptureWalkthroughFooterHeight = 200
-$script:CaptureWalkthroughOutputFrameRate = 6
-$script:CaptureWalkthroughDwellSeconds = 6
-$script:CaptureWalkthroughTypingFrameDurationSeconds = 1.0 / $script:CaptureWalkthroughOutputFrameRate
 $script:CaptureWebPlaywrightVersion = '1.56.1'
 $script:CaptureWebDriverFileName = 'SetupCaptureWebDriver.cjs'
 $script:CaptureWebViewportWidth = 1120
@@ -271,6 +253,13 @@ function Get-CaptureScene {
             Interactions = @()
         },
         [pscustomobject]@{
+            Name = 'github-apply-warnings'
+            Provider = 'github'
+            ExpectedText = 'Warnings to review before applying'
+            Rows = 22
+            Interactions = @()
+        },
+        [pscustomobject]@{
             Name = 'publication-method-branch'
             Provider = 'common'
             ExpectedText = 'Which branch should receive'
@@ -301,14 +290,14 @@ function Get-CaptureScene {
             Name = 'github-menu-existing-repository'
             Provider = 'common'
             ExpectedText = 'Deployment: PROD -'
-            Rows = 48
+            Rows = 84
             Interactions = @()
         },
         [pscustomobject]@{
             Name = 'github-menu-unavailable-shared-repository'
             Provider = 'common'
             ExpectedText = 'Unavailable:'
-            Rows = 48
+            Rows = 84
             Interactions = @()
         },
         [pscustomobject]@{
@@ -372,6 +361,13 @@ function Get-CaptureScene {
             Name = 'branch-strategy'
             Provider = 'common'
             ExpectedText = 'main only (recommended simple option)'
+            Rows = 32
+            Interactions = @()
+        },
+        [pscustomobject]@{
+            Name = 'branch-strategy-pull-requests-required'
+            Provider = 'common'
+            ExpectedText = 'not recommended: pull requests are required for main'
             Rows = 32
             Interactions = @()
         },
@@ -944,6 +940,67 @@ function Get-CaptureScene {
             Interactions = @()
         },
         [pscustomobject]@{
+            Name = 'data-advanced-settings'
+            Provider = 'common'
+            ExpectedText = 'Data scheduling settings'
+            Rows = 32
+            Interactions = @(
+                [pscustomobject]@{ WaitForText = 'Add a data entry'; Input = "$arrowDown$arrowDown$arrowDown$arrowDown$arrowDown$arrowDown`r" }
+            )
+            WebActions = @(
+                [ordered]@{ clickText = 'Configure data' }
+                [ordered]@{ waitText = 'Add a data entry'; timeoutMs = 15000 }
+                [ordered]@{ clickText = 'Advanced settings - max parallel data jobs: 4' }
+            )
+            WebWaitText = 'Data scheduling settings'
+        },
+        [pscustomobject]@{
+            Name = 'data-advanced-max-parallel'
+            Provider = 'common'
+            ExpectedText = 'Maximum concurrent data jobs (1 through 8)'
+            Rows = 32
+            Interactions = @(
+                [pscustomobject]@{ WaitForText = 'Add a data entry'; Input = "$arrowDown$arrowDown$arrowDown$arrowDown$arrowDown$arrowDown`r" },
+                [pscustomobject]@{ WaitForText = 'Data scheduling settings'; Input = "`r" }
+            )
+            WebActions = @(
+                [ordered]@{ clickText = 'Configure data' }
+                [ordered]@{ waitText = 'Add a data entry'; timeoutMs = 15000 }
+                [ordered]@{ clickText = 'Advanced settings - max parallel data jobs: 4' }
+                [ordered]@{ waitText = 'Data scheduling settings'; timeoutMs = 15000 }
+                [ordered]@{ clickText = 'Max parallel data jobs' }
+            )
+            WebWaitText = 'Maximum concurrent data jobs (1 through 8)'
+        },
+        [pscustomobject]@{
+            Name = 'assets-and-hooks-menu'
+            Provider = 'common'
+            ExpectedText = 'Configure assets and hooks'
+            Rows = 40
+            Interactions = @()
+        },
+        [pscustomobject]@{
+            Name = 'assets-and-hooks-editor'
+            Provider = 'common'
+            ExpectedText = 'Edit assets (1 configured)'
+            Rows = 40
+            Interactions = @()
+        },
+        [pscustomobject]@{
+            Name = 'assets-and-hooks-asset-source'
+            Provider = 'common'
+            ExpectedText = 'Choose an asset file or folder'
+            Rows = 32
+            Interactions = @()
+        },
+        [pscustomobject]@{
+            Name = 'assets-and-hooks-hook-stage'
+            Provider = 'common'
+            ExpectedText = 'Hook stage: postDeploy'
+            Rows = 32
+            Interactions = @()
+        },
+        [pscustomobject]@{
             Name = 'configuration-settings-menu'
             Provider = 'common'
             ExpectedText = 'Manage organization and Power Platform settings'
@@ -1075,9 +1132,31 @@ function Get-CaptureScene {
         [pscustomobject]@{
             Name = 'github-advanced-settings'
             Provider = 'github'
-            ExpectedText = 'GitHub OIDC subject format'
+            ExpectedText = 'Configure job runners'
             Rows = 40
             Interactions = @()
+        },
+        [pscustomobject]@{
+            Name = 'github-runner-configuration'
+            Provider = 'github'
+            ExpectedText = 'GitHub runner labels'
+            Rows = 40
+            Interactions = @()
+            WebActions = @(
+                [ordered]@{ clickText = 'Configure job runners' }
+            )
+            WebWaitText = 'GitHub runner labels'
+        },
+        [pscustomobject]@{
+            Name = 'build-export-tuning-editor'
+            Provider = 'common'
+            ExpectedText = 'Maximum parallel exports'
+            Rows = 32
+            Interactions = @()
+            WebActions = @(
+                [ordered]@{ clickText = 'Export concurrency' }
+            )
+            WebWaitText = 'Maximum parallel exports'
         },
         [pscustomobject]@{
             Name = 'github-oidc-identity'
@@ -1089,6 +1168,93 @@ function Get-CaptureScene {
                 [ordered]@{ clickText = 'GitHub OIDC subject format' }
             )
             WebWaitText = 'GitHub OIDC subject format for'
+        },
+        [pscustomobject]@{
+            Name = 'azdo-advanced-settings'
+            Provider = 'azdo'
+            ExpectedText = 'Configure job runners'
+            Rows = 40
+            Interactions = @()
+        },
+        [pscustomobject]@{
+            Name = 'azdo-runner-configuration'
+            Provider = 'azdo'
+            ExpectedText = 'Azure DevOps runner type'
+            Rows = 40
+            Interactions = @()
+            WebActions = @(
+                [ordered]@{ clickText = 'Configure job runners' }
+            )
+            WebWaitText = 'Azure DevOps runner type'
+        },
+        [pscustomobject]@{
+            Name = 'runtime-dependency-pac-cli'
+            Provider = 'common'
+            ExpectedText = 'PAC CLI version (current:'
+            Rows = 40
+            Interactions = @()
+        },
+        [pscustomobject]@{
+            Name = 'runtime-dependency-node'
+            Provider = 'common'
+            ExpectedText = 'Node.js version (current:'
+            Rows = 40
+            Interactions = @()
+        },
+        [pscustomobject]@{
+            Name = 'runtime-dependency-modules'
+            Provider = 'common'
+            ExpectedText = 'PowerShell module dependencies'
+            Rows = 40
+            Interactions = @()
+        },
+        [pscustomobject]@{
+            Name = 'module-configuration-editor'
+            Provider = 'common'
+            ExpectedText = 'Bicep/Terraform modules'
+            Rows = 40
+            Interactions = @()
+        },
+        [pscustomobject]@{
+            Name = 'module-advanced-menu'
+            Provider = 'common'
+            ExpectedText = 'Bicep and Terraform modules'
+            Rows = 36
+            Interactions = @()
+        },
+        [pscustomobject]@{
+            Name = 'module-location-editor'
+            Provider = 'common'
+            ExpectedText = 'Module location'
+            Rows = 32
+            Interactions = @(
+                [pscustomobject]@{ WaitForText = 'Module type'; Input = $enter }
+            )
+            WebActions = @(
+                [ordered]@{ clickText = 'Bicep' }
+            )
+            WebWaitText = 'Module location'
+        },
+        [pscustomobject]@{
+            Name = 'module-path-browser'
+            Provider = 'common'
+            ExpectedText = 'Choose the module file or folder'
+            Rows = 40
+            Interactions = @()
+        },
+        [pscustomobject]@{
+            Name = 'module-parameter-editor'
+            Provider = 'common'
+            ExpectedText = 'Module parameters'
+            Rows = 32
+            Interactions = @()
+        },
+        [pscustomobject]@{
+            Name = 'runtime-dependency-nuget'
+            Provider = 'common'
+            ExpectedText = 'NuGet dependencies'
+            Rows = 40
+            Interactions = @()
         },
         [pscustomobject]@{
             Name = 'github-deployment-environment-selection'
@@ -1309,386 +1475,6 @@ function Resolve-CaptureScene {
     }
 
     return $selectedScenes
-}
-
-function Get-CaptureWalkthroughStep {
-    [CmdletBinding()]
-    [OutputType([object[]])]
-    param()
-
-    $enter = "`r"
-    $arrowDown = "$([char]27)[B"
-
-    return @(
-        [pscustomobject]@{
-            SceneName = 'setup-mode-choice'
-            ExpectedText = 'v0.0.0'
-            CaptionLines = @(
-                'Launch setup.'
-                'Choose a new or existing application repo.'
-            )
-            Interactions = @(
-                [pscustomobject]@{
-                    WaitForText = 'Configure an existing repository'
-                    Input = $enter
-                }
-            )
-            CaptureInitialFrame = $true
-            CaptureFinalFrame = $false
-            HasPromptHelp = $false
-        },
-        [pscustomobject]@{
-            SceneName = 'azdo-authentication'
-            ExpectedText = 'Example organization'
-            CaptionLines = @(
-                'Authenticate with Azure DevOps or GitHub'
-                'and Azure for Dataverse access.'
-            )
-            Interactions = @(
-                [pscustomobject]@{
-                    WaitForText = 'Use existing Azure login: automation@example.invalid'
-                    Input = $enter
-                }
-            )
-            CaptureInitialFrame = $true
-            # A single mocked organization renders as a bare '[y/n]' confirmation,
-            # which is not the authentication screen this step documents.
-            CaptureFinalFrame = $false
-        },
-        [pscustomobject]@{
-            SceneName = 'azdo-project-selection'
-            ExpectedText = 'Create a new repository'
-            CaptionLines = @(
-                'Select an existing project/repo'
-                'or create a new one.'
-            )
-            Interactions = @(
-                [pscustomobject]@{
-                    WaitForText = 'Example project'
-                    Input = $enter
-                }
-            )
-            CaptureInitialFrame = $true
-            CaptureFinalFrame = $true
-        },
-        [pscustomobject]@{
-            SceneName = 'azdo-main-repository-selection'
-            ExpectedText = "Created repository 'contoso-dataverse'."
-            CaptionLines = @(
-                'Name the application repository separately'
-                'from the shared ALM4Dataverse repository.'
-            )
-            Interactions = @(
-                [pscustomobject]@{
-                    WaitForText = 'Create a new repository'
-                    Input = $enter
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Enter the name for the new main repository >'
-                    Input = "contoso-dataverse`r"
-                }
-            )
-            CaptureInitialFrame = $true
-            CaptureFinalFrame = $true
-            HasPromptHelp = $false
-        },
-        [pscustomobject]@{
-            SceneName = 'azdo-shared-repository-selection'
-            ExpectedText = "Created shared repository 'ALM4Dataverse'."
-            CaptionLines = @(
-                'Choose the ALM4Dataverse template repository'
-                'so it can be updated independently.'
-            )
-            Interactions = @(
-                [pscustomobject]@{
-                    WaitForText = 'Create a new repository'
-                    Input = "$([char]27)[B`r"
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Enter the name for the shared repository >'
-                    Input = "ALM4Dataverse`r"
-                },
-                [pscustomobject]@{
-                    WaitForText = "Create shared repository 'ALM4Dataverse'"
-                    Input = "y`r"
-                }
-            )
-            CaptureInitialFrame = $true
-            CaptureFinalFrame = $true
-            HasPromptHelp = $false
-        },
-        [pscustomobject]@{
-            SceneName = 'azdo-shared-repository-update'
-            ExpectedText = 'Fast-forward'
-            CaptionLines = @(
-                'Choose an update strategy only when the shared repo differs.'
-                'When it is current, setup shows no action needed.'
-            )
-            Interactions = @()
-            CaptureInitialFrame = $true
-            CaptureFinalFrame = $true
-        },
-        [pscustomobject]@{
-            SceneName = 'branch-strategy'
-            ExpectedText = 'develop'
-            CaptionLines = @(
-                'Choose a branch strategy (allows isolation of changes and pull requests)'
-                'or start simple with just a main branch.'
-            )
-            Interactions = @(
-                [pscustomobject]@{
-                    WaitForText = 'Choose a branching strategy for this repository'
-                    Input = $arrowDown
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Choose a branching strategy for this repository'
-                    Input = $enter
-                }
-            )
-            CaptureInitialFrame = $true
-            CaptureFinalFrame = $true
-        },
-        [pscustomobject]@{
-            SceneName = 'azdo-dev-environment-selection'
-            ExpectedText = 'UAT'
-            CaptionLines = @(
-                'For each branch, select the DEV'
-                'environment (optional) and its deployment targets.'
-            )
-            Interactions = @(
-                [pscustomobject]@{
-                    WaitForText = 'Choose a branching strategy for this repository'
-                    Input = $arrowDown
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Choose a branching strategy for this repository'
-                    Input = $enter
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Enable DEV environment - Not enabled'
-                    Input = $enter
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Enable DEV environment (recommended)'
-                    Input = $enter
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Enable DEV environment - Enabled'
-                    Input = "$arrowDown$enter"
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = "Select the DEV environment for branch 'main'"
-                    Input = $enter
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Dataverse environment - Contoso Development'
-                    Input = "$arrowDown$arrowDown$arrowDown$enter"
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Credentials - WIF - Example deployment credential'
-                    Input = "$arrowDown$arrowDown$arrowDown$arrowDown$enter"
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Service account - automation@example.invalid'
-                    Input = $enter
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = "Select a deployment environment for branch 'main'"
-                    Input = $enter
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Enable DEV environment - Not enabled'
-                    Input = $enter
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Enable DEV environment (recommended)'
-                    Input = $enter
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Enable DEV environment - Enabled'
-                    Input = "$arrowDown$enter"
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = "Select the DEV environment for branch 'develop'"
-                    Input = $enter
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Dataverse environment - Contoso Development'
-                    Input = "$arrowDown$arrowDown$arrowDown$enter"
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Credentials - WIF - Example deployment credential'
-                    Input = "$arrowDown$arrowDown$arrowDown$arrowDown$enter"
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Service account - automation@example.invalid'
-                    Input = $enter
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = "Select a deployment environment for branch 'develop'"
-                    Input = $arrowDown
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = "Select a deployment environment for branch 'develop'"
-                    Input = $enter
-                }
-            )
-            CaptureInitialFrame = $false
-            CaptureFinalFrame = $true
-        },
-        [pscustomobject]@{
-            SceneName = 'azdo-deployment-short-name'
-            ExpectedText = 'Enter a short name for this environment >'
-            CaptionLines = @(
-                'Give each deployment environment a concise short name.'
-                'test, uat, prod etc.'
-            )
-            Interactions = @(
-                [pscustomobject]@{
-                    WaitForText = 'Enter a short name for this environment >'
-                    Input = 'TEST'
-                }
-            )
-            CaptureInitialFrame = $true
-            CaptureFinalFrame = $true
-        },
-        [pscustomobject]@{
-            SceneName = 'branch-mapping'
-            ExpectedText = 'develop'
-            CaptionLines = @(
-                'Map each branch to the environments it can deploy to.'
-            )
-            Interactions = @(
-                [pscustomobject]@{
-                    WaitForText = 'Configure deployment branch mappings'
-                    Input = $arrowDown
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Configure deployment branch mappings'
-                    Input = $enter
-                }
-            )
-            CaptureInitialFrame = $true
-            CaptureFinalFrame = $true
-        },
-        [pscustomobject]@{
-            SceneName = 'azdo-authentication-type'
-            ExpectedText = 'AuthType'
-            CaptionLines = @(
-                'Choose authentication type for each environment.'
-                'Workload identity federation avoids secrets.'
-            )
-            Interactions = @(
-                [pscustomobject]@{
-                    WaitForText = 'Select Service Principal credentials'
-                    Input = $enter
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Select authentication type for the new service connection'
-                    Input = $enter
-                }
-            )
-            CaptureInitialFrame = $true
-            CaptureFinalFrame = $true
-            HasPromptHelp = $false
-        },
-        [pscustomobject]@{
-            SceneName = 'azdo-setup-change-review'
-            ExpectedText = 'Up/Down=scroll'
-            CaptionLines = @(
-                'Preview the generated file changes'
-            )
-            Interactions = @(
-                [pscustomobject]@{
-                    WaitForText = 'Modified: alm-config.psd1'
-                    Input = $arrowDown
-                    CaptureAfter = $true
-                },
-                [pscustomobject]@{
-                    WaitForText = 'Modified: pipelines/BUILD.yml'
-                    Input = $enter
-                }
-            )
-            CaptureInitialFrame = $true
-            CaptureFinalFrame = $true
-            HasPromptHelp = $false
-        },
-        [pscustomobject]@{
-            SceneName = 'azdo-apply-changes'
-            ExpectedText = 'Azure DevOps ALM4Dataverse setup menu'
-            CaptionLines = @(
-                'Apply the changes when ready.'
-            )
-            Interactions = @(
-                [pscustomobject]@{
-                    WaitForText = 'Apply changes - Ready'
-                    Input = $enter
-                }
-            )
-            CaptureInitialFrame = $true
-            CaptureFinalFrame = $false
-            HasPromptHelp = $false
-        },
-        [pscustomobject]@{
-            SceneName = 'azdo-manual-instructions'
-            ExpectedText = 'Grant admin consent'
-            CaptionLines = @(
-                'Create the app manually with in-console instructions,'
-                'then paste the application (client) ID.'
-            )
-            Interactions = @()
-            CaptureInitialFrame = $true
-            CaptureFinalFrame = $true
-        },
-        [pscustomobject]@{
-            SceneName = 'validation-missing-credentials'
-            ExpectedText = 'no usable client secret or federated identity credential'
-            CaptionLines = @(
-                'Existing apps are validated with details of any problems.'
-                'Continue, recheck, or enter a different application ID.'
-            )
-            Interactions = @()
-            CaptureInitialFrame = $true
-            CaptureFinalFrame = $true
-        },
-        [pscustomobject]@{
-            SceneName = 'github-menu-existing-repository'
-            ExpectedText = 'Deployment: PROD -'
-            CaptionLines = @(
-                'Available for both Azure DevOps and GitHub Actions!'
-            )
-            Interactions = @()
-            CaptureInitialFrame = $false
-            CaptureFinalFrame = $true
-        }
-    )
-}
-
-function Test-CaptureWalkthroughEnabled {
-    [CmdletBinding()]
-    [OutputType([bool])]
-    param(
-        [Parameter()][string]$SceneName,
-        [Parameter()][switch]$SkipAnimation
-    )
-
-    return [string]::IsNullOrWhiteSpace($SceneName) -and -not $SkipAnimation
 }
 
 function Get-RepositoryRoot {
@@ -2164,7 +1950,7 @@ $devEnvironmentEditor = {
     }
 
     # The menu scenes show every step unconfigured. Selection scenes prefill credentials
-    # and ownership so the walkthrough can finish the detail menu after picking Dataverse.
+    # and ownership so a later scene can finish the detail menu after picking Dataverse.
     $initialConfiguration = if ($scene -in @('github-dev-menu', 'azdo-dev-menu')) {
         $mapping.DevEnvironmentConfiguration
     }
@@ -2422,7 +2208,7 @@ switch ($scene) {
     'azdo-apply-changes' {
         $completedSteps = @(
             [pscustomobject]@{
-                Name = 'Configure branches, dev and deployment envs'
+                Name = 'Choose branches and environments'
                 SubItems = @(Get-SetupBranchMenuItem -BranchStates @($script:existingRepositoryBranchMenuStates))
                 IsComplete = $true
                 Action = {}
@@ -2434,10 +2220,18 @@ switch ($scene) {
             -PreviewAction {} `
             -ApplyAction {} | Out-Null
     }
+    'github-apply-warnings' {
+        Confirm-SetupWizardApplyWarning `
+            -Warning @(
+                "Deployment app 'Example deployment app' is used by environments TEST and PROD. Best practice is a different deployment app for each environment.",
+                "Service account 'service@example.com' is used by environments TEST and PROD. Best practice is a different service account for each environment."
+            ) `
+            -ApplyActionName 'Apply changes' | Out-Null
+    }
     'github-apply-changes' {
         $completedSteps = @(
             [pscustomobject]@{
-                Name = 'Configure branches, dev and deployment envs'
+                Name = 'Choose branches and environments'
                 SubItems = @(Get-SetupBranchMenuItem -BranchStates @($script:existingRepositoryBranchMenuStates))
                 IsComplete = $true
                 Action = {}
@@ -2456,8 +2250,9 @@ switch ($scene) {
             }
             [pscustomobject]@{
                 Name = 'Advanced'
-                Summary = 'OIDC subjects: immutable'
+                Summary = 'PAC CLI: shared default; Node.js: shared default; Modules: shared defaults; NuGet: shared defaults; OIDC subjects: immutable; Version 1.0; export parallel (max 2/4); build parallel (max 2, collision guard on); import timeout 10800s'
                 IsComplete = $true
+IsOptional = $true
                 Action = {}
             }
         )
@@ -2550,7 +2345,7 @@ switch ($scene) {
             )
         }
         $solutionSteps = @(
-            [pscustomobject]@{ Name = 'Configure branches, dev and deployment envs'; Summary = 'main'; IsComplete = $true; Action = {} }
+            [pscustomobject]@{ Name = 'Choose branches and environments'; Summary = 'main'; IsComplete = $true; Action = {} }
             [pscustomobject]@{
                 Name = 'Configure solutions'
                 IsOptional = $true
@@ -2588,7 +2383,7 @@ switch ($scene) {
     }
     'component-mapping-main-menu' {
         $steps = @(
-            [pscustomobject]@{ Name = 'Configure branches, dev and deployment envs'; Summary = 'main'; IsComplete = $true; Action = {} }
+            [pscustomobject]@{ Name = 'Choose branches and environments'; Summary = 'main'; IsComplete = $true; Action = {} }
             [pscustomobject]@{ Name = 'Configure solutions'; Summary = '1 solution: ContosoApp'; IsComplete = $true; Action = {} }
             [pscustomobject]@{
                 Name = 'Configure plug-ins, Code Apps and web resources'
@@ -2606,10 +2401,12 @@ switch ($scene) {
             'Browse files already in the repository'
             'I will add files to the repository now, then refresh'
             'Enter a repository-relative path manually'
+            'Enter an absolute path or %VARIABLE% reference'
             'Skip this mapping for now'
         ) -PromptGuidanceLines @(
             'Setup works in a temporary clone of the selected repository.'
-            'Add files now, then refresh the folder browser without leaving setup.'
+            'You can add files there or push them to the configured branch, then refresh the browser.'
+            'Absolute and %VARIABLE% sources are passed to already-built output and are not checked until BUILD.'
         ) -PromptGuidanceDocRelativePath 'docs/config/alm-config.md' -PromptGuidanceRef $script:ALM4DataverseRef | Out-Null
     }
     'component-mapping-type' {
@@ -2662,7 +2459,7 @@ switch ($scene) {
     }
     'solution-checker-configuration' {
         $steps = @(
-            [pscustomobject]@{ Name = 'Configure branches, dev and deployment envs'; Summary = 'main'; IsComplete = $true; Action = {} }
+            [pscustomobject]@{ Name = 'Choose branches and environments'; Summary = 'main'; IsComplete = $true; Action = {} }
             [pscustomobject]@{ Name = 'Configure solutions'; Summary = 'main: contoso_core, contoso_sales'; IsComplete = $true; Action = {} }
             [pscustomobject]@{
                 Name = 'Configure Solution Checker'
@@ -2670,7 +2467,7 @@ switch ($scene) {
                 IsOptional = $true
                 Action = {}
             }
-            [pscustomobject]@{ Name = 'Configure organization and Power Platform settings'; Summary = 'No organization or Power Platform settings configured'; IsOptional = $true; Action = {} }
+            [pscustomobject]@{ Name = 'Configure environment settings'; Summary = 'No organization or Power Platform settings configured'; IsOptional = $true; Action = {} }
         )
         Invoke-SetupWizard -Title 'GitHub Actions ALM4Dataverse setup' -Steps $steps -PreviewAction {} -ApplyAction {} | Out-Null
     }
@@ -2701,6 +2498,69 @@ switch ($scene) {
         Invoke-SetupDataConfigurationEditor `
             -Entries $dataEntries `
             -HelpDocRelativePath 'docs/usage/versioning-configuration-data.md' `
+            -HelpRef $script:ALM4DataverseRef | Out-Null
+    }
+    { $_ -in @('data-advanced-settings', 'data-advanced-max-parallel') } {
+        $dataEntries = @(
+            @{ name = 'categories'; tableName = 'contoso_category'; dependsOn = @() }
+            @{ tableName = 'contoso_setting'; idProperties = @('contoso_name'); onDelete = 'deactivate' }
+        )
+        $dataJobSettings = Get-SetupDataJobSettings -Config @{ dataJobs = @{ maxParallel = 4 } }
+        $action = {
+            Invoke-SetupDataConfigurationEditor `
+                -Entries $dataEntries `
+                -JobSettings $dataJobSettings `
+                -HelpDocRelativePath 'docs/usage/versioning-configuration-data.md' `
+                -HelpRef $script:ALM4DataverseRef | Out-Null
+        }
+        if ($captureMode -eq 'Web') { Invoke-CaptureDataPrompt $action } else { & $action }
+    }
+    { $_ -in @('assets-and-hooks-menu', 'assets-and-hooks-editor', 'assets-and-hooks-asset-source', 'assets-and-hooks-hook-stage') } {
+        $captureAssetRoot = Join-Path ([System.IO.Path]::GetTempPath()) 'alm4dataverse-capture-assets'
+        New-Item -ItemType Directory -Path (Join-Path $captureAssetRoot 'scripts') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $captureAssetRoot 'scripts/postDeploy.ps1') -Value 'param($Context)'
+        Set-Content -LiteralPath (Join-Path $captureAssetRoot 'scripts/preDeploy.ps1') -Value 'param($Context)'
+        $captureAssetConfiguration = [pscustomobject]@{
+            Assets = @('scripts')
+            Hooks  = [ordered]@{ postDeploy = @('scripts/postDeploy.ps1', 'scripts/preDeploy.ps1') }
+        }
+    }
+    'assets-and-hooks-menu' {
+        $steps = @(
+            [pscustomobject]@{ Name = 'Choose branches and environments'; Summary = 'main'; IsComplete = $true; Action = {} }
+            [pscustomobject]@{ Name = 'Configure solutions'; Summary = '1 solution: ContosoApp'; IsComplete = $true; Action = {} }
+            [pscustomobject]@{ Name = 'Configure data'; Summary = 'Not configured'; IsOptional = $true; Action = {} }
+            [pscustomobject]@{
+                Name = 'Configure assets and hooks'
+                IsOptional = $true
+                Summary = { Get-SetupDeploymentAssetAndHookSummary -Configuration $captureAssetConfiguration }
+                SubItems = { Get-SetupDeploymentAssetAndHookMenuItems -Configuration $captureAssetConfiguration }
+                Action = {}
+            }
+            [pscustomobject]@{ Name = 'Preview changes'; Summary = 'Review generated files'; Action = {} }
+        )
+        Invoke-SetupWizard -Title 'GitHub Actions ALM4Dataverse setup' -Steps $steps -PreviewAction {} -ApplyAction {} | Out-Null
+    }
+    'assets-and-hooks-editor' {
+        Invoke-SetupDeploymentAssetAndHookEditor `
+            -RepositoryRoot $captureAssetRoot `
+            -Configuration $captureAssetConfiguration `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef $script:ALM4DataverseRef | Out-Null
+    }
+    'assets-and-hooks-asset-source' {
+        Read-SetupDeploymentRepositoryPath `
+            -RepositoryRoot $captureAssetRoot `
+            -Title 'Choose an asset file or folder' `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
+            -HelpRef $script:ALM4DataverseRef | Out-Null
+    }
+    'assets-and-hooks-hook-stage' {
+        Invoke-SetupDeploymentHookStageMenu `
+            -Stage 'postDeploy' `
+            -RepositoryRoot $captureAssetRoot `
+            -Configuration $captureAssetConfiguration `
+            -HelpDocRelativePath 'docs/setup/assets-and-hooks.md' `
             -HelpRef $script:ALM4DataverseRef | Out-Null
     }
     'configuration-settings-menu' {
@@ -2837,13 +2697,85 @@ switch ($scene) {
         }
     }
     'github-advanced-settings' {
+        $tuningState = [pscustomobject]@{
+            BuildExportTuning        = [ordered]@{
+                'buildVersion.branches' = [ordered]@{ develop = '1.5' }
+                'export.maxParallel'    = 3
+            }
+            BuildExportTuningChanged = $false
+        }
         $advancedSteps = @(
+            [pscustomobject]@{
+                Name = 'Configure job runners'
+                Summary = 'Provider defaults'
+                IsComplete = $true
+                IsOptional = $true
+                Action = {}
+            }
             [pscustomobject]@{
                 Name = 'GitHub OIDC subject format'
                 Summary = 'Legacy subjects'
                 IsComplete = $true
+IsOptional = $true
                 Action = {}
             }
+            [pscustomobject]@{
+                Name = 'PAC CLI version'
+                Summary = 'Shared default (2.16.1)'
+                IsComplete = $true
+IsOptional = $true
+                Action = {}
+            }
+            [pscustomobject]@{
+                Name = 'Node.js version'
+                Summary = 'Shared default (26)'
+                IsComplete = $true
+IsOptional = $true
+                Action = {}
+            }
+            [pscustomobject]@{
+                Name = 'PowerShell module dependencies'
+                Summary = '2 shared module(s)'
+                IsComplete = $true
+IsOptional = $true
+                Action = {}
+            }
+            [pscustomobject]@{
+                Name = 'NuGet dependencies'
+                Summary = '1 shared package(s)'
+                IsComplete = $true
+IsOptional = $true
+                Action = {}
+            }
+            [pscustomobject]@{
+                Name = 'Bicep and Terraform modules'
+                Summary = '1 module(s) configured'
+                IsComplete = $true
+IsOptional = $true
+                Action = {}
+            }
+            [pscustomobject]@{
+                Name = 'Configuration ownership'
+                Summary = (Get-SetupConfigurationOwnershipSummary -Ownership @(
+                    Get-SetupConfigurationOwnership -Configuration @{
+                        provider = 'GitHub'
+                        repository = 'example-org/alm-templates'
+                        ref = 'stable'
+                        GitHubUseEnvironments = $true
+                        GitHubDeploymentPromotionMode = 'manual-gate-tag'
+                        GitHubUseRepositoryVariablePrefix = $true
+                        branches = @{}
+                        solutions = @()
+                        data = @()
+                    }))
+                IsComplete = $true
+IsOptional = $true
+                Action = {}
+            }
+            New-SetupBuildExportTuningWizardStep -Scope Version -Name 'Version base and branch overrides' -WizardState $tuningState -HelpRef $script:ALM4DataverseRef
+            New-SetupBuildExportTuningWizardStep -Scope Export -Name 'Export concurrency' -WizardState $tuningState -HelpRef $script:ALM4DataverseRef
+            New-SetupBuildExportTuningWizardStep -Scope Build -Name 'Build concurrency and version collision guard' -WizardState $tuningState -HelpRef $script:ALM4DataverseRef
+            New-SetupBuildExportTuningWizardStep -Scope Import -Name 'Import timeout' -WizardState $tuningState -HelpRef $script:ALM4DataverseRef
         )
         Invoke-SetupWizard `
             -Title 'Advanced GitHub settings' `
@@ -2853,6 +2785,314 @@ switch ($scene) {
             -ReturnToCaller `
             -HelpDocRelativePath 'docs/config/github-secrets.md' `
             -HelpRef $script:ALM4DataverseRef | Out-Null
+    }
+    { $_ -in @('github-runner-menu', 'github-runner-configuration') } {
+        $runnerPrompt = {
+            Invoke-SetupRunnerConfigurationEditor `
+                -Provider GitHub `
+                -InitialConfiguration ([ordered]@{
+                    GitHub = [ordered]@{
+                        default = [ordered]@{
+                            runsOn = @('self-hosted', 'linux', 'x64')
+                            container = [ordered]@{ image = 'ghcr.io/example/alm-runner:1.0' }
+                        }
+                        jobs = [ordered]@{
+                            deployment = [ordered]@{
+                                runsOn = @('self-hosted', 'linux', 'x64', 'deployment')
+                            }
+                        }
+                    }
+                }) `
+                -HelpDocRelativePath 'docs/config/alm-config.md' `
+                -HelpRef $script:ALM4DataverseRef | Out-Null
+        }
+        if ($captureMode -eq 'Web') {
+            $runnerSteps = @(
+                [pscustomobject]@{
+                    Name = 'Configure job runners'
+                    Summary = 'GitHub default; 1 job override'
+                    IsComplete = $true
+                    IsOptional = $true
+                    Action = $runnerPrompt
+                }
+            )
+            Invoke-SetupWizard `
+                -Title 'Advanced GitHub settings' `
+                -Steps $runnerSteps `
+                -ApplyAction { return $true } `
+                -ApplyActionName 'Back to setup' `
+                -ReturnToCaller `
+                -HelpDocRelativePath 'docs/config/alm-config.md' `
+                -HelpRef $script:ALM4DataverseRef | Out-Null
+        }
+        else {
+            & $runnerPrompt
+        }
+    }
+    'azdo-advanced-settings' {
+        $tuningState = [pscustomobject]@{
+            BuildExportTuning        = [ordered]@{
+                'buildVersion.branches' = [ordered]@{ develop = '1.5' }
+                'export.maxParallel'    = 3
+            }
+            BuildExportTuningChanged = $false
+        }
+        $advancedSteps = @(
+            [pscustomobject]@{
+                Name = 'Configure job runners'
+                Summary = 'Provider defaults'
+                IsComplete = $true
+                IsOptional = $true
+                Action = {}
+            }
+            [pscustomobject]@{
+                Name = 'PAC CLI version'
+                Summary = 'Shared default (2.16.1)'
+                IsComplete = $true
+IsOptional = $true
+                Action = {}
+            }
+            [pscustomobject]@{
+                Name = 'Node.js version'
+                Summary = 'Shared default (26)'
+                IsComplete = $true
+IsOptional = $true
+                Action = {}
+            }
+            [pscustomobject]@{
+                Name = 'PowerShell module dependencies'
+                Summary = '2 shared module(s)'
+                IsComplete = $true
+IsOptional = $true
+                Action = {}
+            }
+            [pscustomobject]@{
+                Name = 'NuGet dependencies'
+                Summary = '1 shared package(s)'
+                IsComplete = $true
+IsOptional = $true
+                Action = {}
+            }
+            [pscustomobject]@{
+                Name = 'Bicep and Terraform modules'
+                Summary = '1 module(s) configured'
+                IsComplete = $true
+IsOptional = $true
+                Action = {}
+            }
+            [pscustomobject]@{
+                Name = 'Configuration ownership'
+                Summary = (Get-SetupConfigurationOwnershipSummary -Ownership @(
+                    Get-SetupConfigurationOwnership -Configuration @{
+                        provider = 'azDO'
+                        repository = 'ALM4Dataverse'
+                        ref = 'stable'
+                        azDOUseAlm4DataverseExtension = $true
+                        branches = @{}
+                        solutions = @()
+                        data = @()
+                    }))
+                IsComplete = $true
+IsOptional = $true
+                Action = {}
+            }
+            New-SetupBuildExportTuningWizardStep -Scope Version -Name 'Version base and branch overrides' -WizardState $tuningState -HelpRef $script:ALM4DataverseRef
+            New-SetupBuildExportTuningWizardStep -Scope Export -Name 'Export concurrency' -WizardState $tuningState -HelpRef $script:ALM4DataverseRef
+            New-SetupBuildExportTuningWizardStep -Scope Build -Name 'Build concurrency and version collision guard' -WizardState $tuningState -HelpRef $script:ALM4DataverseRef
+            New-SetupBuildExportTuningWizardStep -Scope Import -Name 'Import timeout' -WizardState $tuningState -HelpRef $script:ALM4DataverseRef
+        )
+        Invoke-SetupWizard `
+            -Title 'Advanced Azure DevOps settings' `
+            -Steps $advancedSteps `
+            -ApplyAction { return $true } `
+            -ApplyActionName 'Back to setup' `
+            -ReturnToCaller `
+            -HelpDocRelativePath 'docs/setup/automated-setup.md' `
+            -HelpRef $script:ALM4DataverseRef | Out-Null
+    }
+    { $_ -in @('azdo-runner-menu', 'azdo-runner-configuration') } {
+        $runnerPrompt = {
+            Invoke-SetupRunnerConfigurationEditor `
+                -Provider azDO `
+                -InitialConfiguration ([ordered]@{
+                    azDO = [ordered]@{
+                        default = [ordered]@{
+                            pool = [ordered]@{ vmImage = 'ubuntu-latest' }
+                            container = [ordered]@{ image = 'ubuntu:24.04' }
+                        }
+                        jobs = [ordered]@{
+                            deployment = [ordered]@{
+                                pool = [ordered]@{
+                                    name = 'Example-Production'
+                                    demands = @('Agent.OS -equals Linux')
+                                }
+                            }
+                        }
+                    }
+                }) `
+                -HelpDocRelativePath 'docs/config/alm-config.md' `
+                -HelpRef $script:ALM4DataverseRef | Out-Null
+        }
+        if ($captureMode -eq 'Web') {
+            $runnerSteps = @(
+                [pscustomobject]@{
+                    Name = 'Configure job runners'
+                    Summary = 'Azure DevOps default; 1 job override'
+                    IsComplete = $true
+                    IsOptional = $true
+                    Action = $runnerPrompt
+                }
+            )
+            Invoke-SetupWizard `
+                -Title 'Advanced Azure DevOps settings' `
+                -Steps $runnerSteps `
+                -ApplyAction { return $true } `
+                -ApplyActionName 'Back to setup' `
+                -ReturnToCaller `
+                -HelpDocRelativePath 'docs/config/alm-config.md' `
+                -HelpRef $script:ALM4DataverseRef | Out-Null
+        }
+        else {
+            & $runnerPrompt
+        }
+    }
+    { $_ -in @('runtime-dependency-pac-cli', 'runtime-dependency-node', 'runtime-dependency-modules', 'runtime-dependency-nuget') } {
+        $captureDependencyDefaults = [pscustomobject]@{
+            IsAvailable        = $true
+            PacCliVersion      = '2.16.1'
+            NodeVersion        = '26'
+            ScriptDependencies = [ordered]@{
+                'Rnwood.Dataverse.Data.PowerShell' = '3.5.5'
+                'Az.Accounts'                      = '5.5.0'
+            }
+            NuGetDependencies  = [ordered]@{ DotLiquid = '2.3.260' }
+        }
+        $captureDependencies = [pscustomobject]@{
+            PacCliVersion                = '2.15.0'
+            NodeVersion                  = '22'
+            ScriptDependencies           = [ordered]@{ 'PnP.PowerShell' = '1.12.0' }
+            NuGetDependencies            = [ordered]@{ 'Newtonsoft.Json' = '13.0.3' }
+            ScriptDependenciesShapeError = ''
+            NuGetDependenciesShapeError  = ''
+        }
+        $dependencyItem = switch ($scene) {
+            'runtime-dependency-pac-cli' { 'PacCliVersion' }
+            'runtime-dependency-node' { 'NodeVersion' }
+            'runtime-dependency-modules' { 'ScriptDependencies' }
+            'runtime-dependency-nuget' { 'NuGetDependencies' }
+        }
+        Invoke-SetupRuntimeDependencyEditor `
+            -Item $dependencyItem `
+            -Configuration $captureDependencies `
+            -Defaults $captureDependencyDefaults `
+            -HelpDocRelativePath 'docs/setup/runtime-dependencies.md' `
+            -HelpRef $script:ALM4DataverseRef | Out-Null
+    }
+    'module-configuration-editor' {
+        $captureModules = [pscustomobject]@{
+            Modules = @(
+                [ordered]@{
+                    type = 'bicep'
+                    path = 'infrastructure/main.bicep'
+                    scope = [ordered]@{
+                        type = 'resourceGroup'
+                        subscriptionId = 'AZURE_SUBSCRIPTION_ID'
+                        resourceGroup = 'AZURE_RESOURCE_GROUP'
+                    }
+                    parameters = [ordered]@{ location = 'AZURE_LOCATION' }
+                }
+            )
+            ShapeError = ''
+        }
+        Invoke-SetupModuleEditor `
+            -Configuration $captureModules `
+            -HelpDocRelativePath 'docs/setup/infrastructure-modules.md' `
+            -HelpRef $script:ALM4DataverseRef | Out-Null
+    }
+    'module-advanced-menu' {
+        $captureModuleState = [pscustomobject]@{
+            Modules = [pscustomobject]@{
+                Modules = @(
+                    [ordered]@{
+                        type = 'bicep'
+                        path = 'infrastructure/main.bicep'
+                        parameters = [ordered]@{ location = 'AZURE_LOCATION' }
+                    }
+                )
+                ShapeError = ''
+            }
+            ModulesChanged = $false
+            RepositoryRoot = ''
+            RepositoryBranch = 'main'
+        }
+        Invoke-SetupWizard `
+            -Title 'Advanced setup' `
+            -Steps @(New-SetupModuleWizardStep -WizardState $captureModuleState -HelpRef $script:ALM4DataverseRef) `
+            -ApplyAction { return $true } `
+            -ApplyActionName 'Back to setup' `
+            -ReturnToCaller `
+            -HelpDocRelativePath 'docs/setup/advanced-settings.md' `
+            -HelpRef $script:ALM4DataverseRef | Out-Null
+    }
+    'module-location-editor' {
+        Read-SetupModuleEntry `
+            -HelpDocRelativePath 'docs/setup/infrastructure-modules.md' `
+            -HelpRef $script:ALM4DataverseRef | Out-Null
+    }
+    'module-path-browser' {
+        $captureModuleRoot = Join-Path ([System.IO.Path]::GetTempPath()) 'alm4dataverse-module-capture-repository'
+        New-Item -ItemType Directory -Path (Join-Path $captureModuleRoot 'infrastructure') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $captureModuleRoot 'infrastructure/main.bicep') -Value 'param location string'
+        Select-SetupRepositoryPath `
+            -RepositoryRoot $captureModuleRoot `
+            -InitialRelativePath 'infrastructure' `
+            -Title 'Choose the module file or folder' `
+            -AllowFiles `
+            -RepositoryBranch '' `
+            -HelpDocRelativePath 'docs/setup/infrastructure-modules.md' `
+            -HelpRef $script:ALM4DataverseRef | Out-Null
+    }
+    'module-parameter-editor' {
+        $captureParameters = [ordered]@{
+            location = 'AZURE_LOCATION'
+            environmentName = 'TARGET_ENVIRONMENT'
+        }
+        Invoke-SetupModuleParameterEditor `
+            -Parameters $captureParameters `
+            -HelpDocRelativePath 'docs/setup/infrastructure-modules.md' `
+            -HelpRef $script:ALM4DataverseRef | Out-Null
+    }
+    'build-export-tuning-editor' {
+        $tuningPrompt = {
+            Invoke-SetupBuildExportTuningEditor `
+                -Settings ([ordered]@{
+                    'export.maxParallel' = 3
+                }) `
+                -Scope Export `
+                -HelpDocRelativePath 'docs/setup/build-export-tuning.md' `
+                -HelpRef $script:ALM4DataverseRef | Out-Null
+        }
+        if ($captureMode -eq 'Web') {
+            $tuningSteps = @(
+                [pscustomobject]@{
+                    Name = 'Export concurrency'
+                    IsComplete = $true
+                    Summary = 'Parallel; max parallel 3; 4 concurrent operations'
+                    Action = $tuningPrompt
+                }
+            )
+            Invoke-SetupWizard `
+                -Title 'Advanced GitHub settings' `
+                -Steps $tuningSteps `
+                -ApplyAction { return $true } `
+                -ApplyActionName 'Back to setup' `
+                -ReturnToCaller `
+                -HelpDocRelativePath 'docs/setup/build-export-tuning.md' `
+                -HelpRef $script:ALM4DataverseRef | Out-Null
+        }
+        else {
+            & $tuningPrompt
+        }
     }
     'github-oidc-identity' {
         $oidcPrompt = {
@@ -2877,6 +3117,7 @@ switch ($scene) {
                     Name = 'GitHub OIDC subject format'
                     Summary = 'Legacy subjects'
                     IsComplete = $true
+IsOptional = $true
                     Action = $oidcPrompt
                 }
             )
@@ -2912,7 +3153,7 @@ switch ($scene) {
         $isGitHubSetup = $scene.StartsWith('github-', [StringComparison]::Ordinal)
         $isSharedRepositoryUnavailable = $scene -like '*unavailable-shared-repository'
         $isExistingRepository = $scene -like '*existing-repository' -or $isSharedRepositoryUnavailable
-        $branchStepName = 'Configure branches, dev and deployment envs'
+        $branchStepName = 'Choose branches and environments'
         $branchStates = if ($isExistingRepository) {
             $script:existingRepositoryBranchMenuStates
         }
@@ -2929,9 +3170,10 @@ switch ($scene) {
             @(
                 $branchStepName,
                 'Configure solutions',
-                'Configure organization and Power Platform settings',
+                'Configure environment settings',
                 'Configure plug-ins, Code Apps and web resources',
                 'Configure data',
+                'Configure assets and hooks',
                 'Advanced'
             )
         }
@@ -2939,9 +3181,11 @@ switch ($scene) {
             @(
                 $branchStepName,
                 'Configure solutions',
-                'Configure organization and Power Platform settings',
+                'Configure environment settings',
                 'Configure plug-ins, Code Apps and web resources',
-                'Configure data'
+                'Configure data',
+                'Configure assets and hooks',
+                'Advanced'
             )
         }
         $branchSummaries = if ($isExistingRepository) {
@@ -2949,7 +3193,13 @@ switch ($scene) {
                 'Configure solutions' = 'develop: Core, Sales'
                 'Configure plug-ins, Code Apps and web resources' = '1 mapping'
                 'Configure data' = '2 entries: categories, contoso_setting'
-                'Advanced' = 'OIDC subjects: immutable'
+                'Configure assets and hooks' = '1 asset; 1 hook stage: postDeploy'
+                'Advanced' = if ($isGitHubSetup) {
+                    'PAC CLI: shared default; Node.js: shared default; Modules: shared defaults; NuGet: shared defaults; OIDC subjects: immutable; Version 1.0; export parallel (max 2/4); build parallel (max 2, collision guard on); import timeout 10800s'
+                }
+                else {
+                    'PAC CLI: shared default; Node.js: shared default; Modules: shared defaults; NuGet: shared defaults; Version 1.0; export parallel (max 2/4); build parallel (max 2, collision guard on); import timeout 10800s'
+                }
             }
         }
         else {
@@ -2983,6 +3233,15 @@ switch ($scene) {
         }
         else {
             @()
+        }
+        $sampleAssetAndHookConfiguration = if ($isExistingRepository) {
+            [pscustomobject]@{
+                Assets = @('scripts')
+                Hooks  = [ordered]@{ postDeploy = @('scripts/postDeploy.ps1') }
+            }
+        }
+        else {
+            [pscustomobject]@{ Assets = @(); Hooks = [ordered]@{} }
         }
         $sampleMappingSolutions = if ($isExistingRepository) {
             @(@{ name = 'Core'; mappings = @(@{ type = 'Folder'; source = 'webresources/core'; destination = 'WebResources/Core' }); codeApps = @() })
@@ -3023,6 +3282,17 @@ switch ($scene) {
             Action = {}
             IsComplete = -not $isSharedRepositoryUnavailable
         }
+        $strategyStep = if ($isGitHubSetup) {
+            [pscustomobject]@{
+                Name = 'Configure GitHub deployment strategy'
+                Summary = 'GitHub environments; manual-gate-tag'
+                Action = {}
+                IsComplete = $true
+            }
+        }
+        else {
+            $null
+        }
         $publicationStep = [pscustomobject]@{
             Name = 'Choose publication method'
             Summary = 'main: direct commit for all branches'
@@ -3039,6 +3309,7 @@ switch ($scene) {
                 }
                 $step = [pscustomobject]@{
                     Name = $stepName
+                    Help = Get-SetupStepHelpText -Name $stepName
                     Summary = $stepSummary
                     Action = {}
                 }
@@ -3052,11 +3323,18 @@ switch ($scene) {
                         -NotePropertyName 'IsComplete' `
                         -NotePropertyValue (Test-BranchEnvironmentConfigurationComplete -BranchStates @($branchStates))
                 }
-                elseif ($stepName -eq 'Configure organization and Power Platform settings') {
+                elseif ($stepName -eq 'Configure environment settings') {
                     Add-Member `
                         -InputObject $step `
                         -NotePropertyName 'SubItems' `
                         -NotePropertyValue @(Get-SetupConfigurationSettingMenuItems -Settings $sampleSettings)
+                    Add-Member -InputObject $step -NotePropertyName 'IsOptional' -NotePropertyValue $true
+                }
+                elseif ($stepName -eq 'Configure assets and hooks') {
+                    Add-Member `
+                        -InputObject $step `
+                        -NotePropertyName 'SubItems' `
+                        -NotePropertyValue @(Get-SetupDeploymentAssetAndHookMenuItems -Configuration $sampleAssetAndHookConfiguration)
                     Add-Member -InputObject $step -NotePropertyName 'IsOptional' -NotePropertyValue $true
                 }
                 elseif ($stepName -eq 'Configure solutions') {
@@ -3083,10 +3361,13 @@ switch ($scene) {
                         -NotePropertyValue @(Get-SetupDataMenuItems -Entries $sampleDataEntries)
                     Add-Member -InputObject $step -NotePropertyName 'IsOptional' -NotePropertyValue $true
                 }
+                elseif ($stepName -eq 'Advanced') {
+                    Add-Member -InputObject $step -NotePropertyName 'IsOptional' -NotePropertyValue $true
+                }
                 $step
             }
         )
-        $setupSteps = @($sharedRepositoryStep, $sharedRepositoryVersionStep, $publicationStep) + $branchSteps
+        $setupSteps = @($sharedRepositoryStep, $sharedRepositoryVersionStep) + @($strategyStep | Where-Object { $null -ne $_ }) + @($publicationStep) + $branchSteps
         Invoke-SetupWizard `
             -Title $setupTitle `
             -Steps $setupSteps `
@@ -3096,7 +3377,7 @@ switch ($scene) {
     }
     { $_ -in @('github-setup-change-review', 'azdo-setup-change-review') } {
         # Build the review menu from the same file-change shape the real review uses so
-        # selecting a file still opens its diff for the walkthrough capture.
+        # selecting a file still opens its diff for the scene capture.
         $isGitHubReview = $scene -eq 'github-setup-change-review'
         $workflowRoot = if ($isGitHubReview) { '.github/workflows' } else { 'pipelines' }
         $fileChanges = @(
@@ -3154,6 +3435,9 @@ switch ($scene) {
     }
     'branch-strategy' {
         Select-BranchEnvironmentMapping -InitialBranchMappings @() -IsNewRepository -Ref $script:ALM4DataverseRef
+    }
+    'branch-strategy-pull-requests-required' {
+        Select-BranchEnvironmentMapping -InitialBranchMappings @() -IsNewRepository -PullRequestsRequired $true -DefaultBranch 'main' -Ref $script:ALM4DataverseRef
     }
     'branch-name' {
         $mainBranch = [pscustomobject]@{
@@ -3476,20 +3760,6 @@ function Get-CapturePowerShellExecutable {
     $powerShellCommand = Get-Command -Name 'pwsh' -CommandType Application -ErrorAction Stop |
         Select-Object -First 1
     return $powerShellCommand.Source
-}
-
-function Get-CaptureFfmpegExecutable {
-    [CmdletBinding()]
-    [OutputType([string])]
-    param()
-
-    $ffmpegCommand = Get-Command -Name 'ffmpeg' -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($null -eq $ffmpegCommand) {
-        throw 'Full screenshot capture requires ffmpeg with drawtext and fontconfig support. Install ffmpeg or rerun with -SkipAnimation.'
-    }
-
-    return $ffmpegCommand.Source
 }
 
 function Get-CaptureNodeExecutable {
@@ -3850,189 +4120,6 @@ function Invoke-CaptureWebScene {
     }
     finally {
         Close-CaptureWebSceneHost -SceneHost $sceneHost
-    }
-}
-
-function Get-CaptureWalkthroughWebAction {
-    <#
-    .SYNOPSIS
-        Translates one recorded scenario interaction into browser steps.
-    .DESCRIPTION
-        Console scenarios describe keystrokes. In the browser the same choice is a
-        click on the matching option or button, typed text fills the prompt field, and
-        a confirmation becomes a Yes or No button.
-    .PARAMETER Interaction
-        Walkthrough interaction with WaitForText and Input.
-    .PARAMETER FramePattern
-        Screenshot pattern written for every typed character.
-    #>
-    [CmdletBinding()]
-    [OutputType([object[]])]
-    param(
-        [Parameter(Mandatory)][pscustomobject]$Interaction,
-        [Parameter(Mandatory)][AllowEmptyString()][string]$FramePattern
-    )
-
-    $inputText = [string]$Interaction.Input
-    $target = [string]$Interaction.WaitForText
-    if ($inputText -match '^(\x1b\[[A-D])*\r$') {
-        return @([ordered]@{ clickText = $target })
-    }
-
-    if ($inputText -match '^[yY]$' -or $inputText -match '^[yY]\r$') {
-        return @([ordered]@{ clickRole = 'button'; name = 'Yes'; exact = $true })
-    }
-    if ($inputText -match '^[nN]$' -or $inputText -match '^[nN]\r$') {
-        return @([ordered]@{ clickRole = 'button'; name = 'No'; exact = $true })
-    }
-
-    if ($inputText.EndsWith("`r")) {
-        $typedText = $inputText.Substring(0, $inputText.Length - 1)
-        return @(
-            [ordered]@{ typeText = $typedText; framePattern = $FramePattern }
-            [ordered]@{ clickRole = 'button'; name = 'Continue'; exact = $true }
-        )
-    }
-
-    return @([ordered]@{ typeText = $inputText; framePattern = $FramePattern })
-}
-
-function Invoke-CaptureWebWalkthrough {
-    <#
-    .SYNOPSIS
-        Builds the README walkthrough GIF from the real browser setup.
-    .DESCRIPTION
-        Each walkthrough step captures the same browser screen its guide documents,
-        including the clicks that reach a detail step, and the frames reuse the scene
-        captions with the standard footer.
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][string]$RepositoryRoot,
-        [Parameter(Mandatory)][string]$FfmpegExecutable,
-        [Parameter(Mandatory)][pscustomobject]$Runtime
-    )
-
-    $steps = @(Get-CaptureWalkthroughStep)
-    $scenes = @(Get-CaptureScene)
-    foreach ($step in $steps) {
-        if ($null -eq ($scenes | Where-Object { $_.Name -eq $step.SceneName } | Select-Object -First 1)) {
-            throw "Setup walkthrough references unknown screenshot scene '$($step.SceneName)'."
-        }
-    }
-
-    $logoPath = Join-Path $RepositoryRoot 'logo.png'
-    if (-not (Test-Path -LiteralPath $logoPath -PathType Leaf)) {
-        throw "Setup walkthrough logo '$logoPath' was not found."
-    }
-
-    $fontFamilyName = Get-CaptureFontFamily
-    $temporaryDirectory = Join-Path ([System.IO.Path]::GetTempPath()) (
-        'alm4dataverse-setup-walkthrough-' + [guid]::NewGuid().ToString('N')
-    )
-    [System.IO.Directory]::CreateDirectory($temporaryDirectory) | Out-Null
-    try {
-        $frameNumber = 0
-        $frameManifestLines = [System.Collections.Generic.List[string]]::new()
-        $frameManifestLines.Add('ffconcat version 1.0')
-        $introFramePath = Join-Path $temporaryDirectory ('frame-{0:D3}.png' -f $frameNumber)
-        Invoke-CaptureWalkthroughFrame `
-            -FfmpegExecutable $FfmpegExecutable `
-            -FontFamilyName $fontFamilyName `
-            -WorkingDirectory $temporaryDirectory `
-            -OutputPath $introFramePath `
-            -LogoPath $logoPath `
-            -Title 'ALM4Dataverse  - automated setup' `
-            -Subtitle 'the easiest way to get powerful ALM for Dataverse/D365/Power Platform set up in minutes'
-        $frameManifestLines.Add("file '$([System.IO.Path]::GetFileName($introFramePath))'")
-        $frameManifestLines.Add(
-            [string]::Format(
-                [System.Globalization.CultureInfo]::InvariantCulture,
-                'duration {0:0.#########}',
-                $script:CaptureWalkthroughDwellSeconds
-            )
-        )
-
-        $stepNumber = 0
-        foreach ($step in $steps) {
-            $stepNumber++
-            $scene = @($scenes | Where-Object { $_.Name -eq $step.SceneName })[0]
-            $checkpointPath = Join-Path $temporaryDirectory ('checkpoint-{0:D3}.png' -f $stepNumber)
-            $sceneWorkingDirectory = Join-Path $temporaryDirectory ('step-{0:D3}' -f $stepNumber)
-            Invoke-CaptureWebScene `
-                -Scene $scene `
-                -RepositoryRoot $RepositoryRoot `
-                -OutputPath $checkpointPath `
-                -Runtime $Runtime `
-                -WorkingDirectory $sceneWorkingDirectory
-
-            $frameNumber++
-            $framePath = Join-Path $temporaryDirectory ('frame-{0:D3}.png' -f $frameNumber)
-            Invoke-CaptureWalkthroughFrame `
-                -FfmpegExecutable $FfmpegExecutable `
-                -FontFamilyName $fontFamilyName `
-                -WorkingDirectory $temporaryDirectory `
-                -OutputPath $framePath `
-                -SourceImagePath $checkpointPath `
-                -CaptionLines $step.CaptionLines
-            $frameManifestLines.Add("file '$([System.IO.Path]::GetFileName($framePath))'")
-            $frameManifestLines.Add(
-                [string]::Format(
-                    [System.Globalization.CultureInfo]::InvariantCulture,
-                    'duration {0:0.#########}',
-                    $script:CaptureWalkthroughDwellSeconds
-                )
-            )
-        }
-
-        if ($frameNumber -lt 1) {
-            throw 'No frames were captured for the setup walkthrough.'
-        }
-        $lastFramePath = Join-Path $temporaryDirectory ('frame-{0:D3}.png' -f $frameNumber)
-        $frameManifestLines.Add("file '$([System.IO.Path]::GetFileName($lastFramePath))'")
-        [System.IO.File]::WriteAllLines(
-            (Join-Path $temporaryDirectory 'walkthrough-frames.ffconcat'),
-            $frameManifestLines,
-            [System.Text.UTF8Encoding]::new($false)
-        )
-
-        $temporaryGifPath = Join-Path $temporaryDirectory 'setup-walkthrough.gif'
-        $paletteFilter = '[0:v]fps={0},split[palette_source][frame_source];[palette_source]palettegen=stats_mode=diff[palette];[frame_source][palette]paletteuse=dither=bayer:bayer_scale=3[gif]' -f `
-            $script:CaptureWalkthroughOutputFrameRate
-        Invoke-CaptureProcess `
-            -ExecutablePath $FfmpegExecutable `
-            -Arguments @(
-                '-hide_banner', '-loglevel', 'error', '-y',
-                '-f', 'concat',
-                '-safe', '0',
-                '-i', 'walkthrough-frames.ffconcat',
-                '-filter_complex', $paletteFilter,
-                '-map', '[gif]',
-                '-loop', '0',
-                $temporaryGifPath
-            ) `
-            -WorkingDirectory $temporaryDirectory `
-            -Operation 'setup walkthrough GIF encoding'
-
-        $temporaryGif = Get-Item -LiteralPath $temporaryGifPath -ErrorAction Stop
-        if ($temporaryGif.Length -le 0) {
-            throw 'FFmpeg created an empty setup walkthrough GIF.'
-        }
-
-        $outputPath = Join-Path $RepositoryRoot $script:CaptureWalkthroughRelativePath
-        Move-Item -LiteralPath $temporaryGifPath -Destination $outputPath -Force
-        $relativeOutputPath = [System.IO.Path]::GetRelativePath($RepositoryRoot, $outputPath).Replace('\', '/')
-        Write-Output "Captured $relativeOutputPath."
-    }
-    finally {
-        if (Test-Path -LiteralPath $temporaryDirectory -PathType Container) {
-            try {
-                Remove-Item -LiteralPath $temporaryDirectory -Recurse -Force -ErrorAction Stop
-            }
-            catch {
-                Write-Warning "Could not remove temporary walkthrough files from '$temporaryDirectory': $($_.Exception.Message)"
-            }
-        }
     }
 }
 
@@ -4554,6 +4641,25 @@ function Invoke-CaptureProcess {
     }
 }
 
+function Save-CaptureSceneFrame {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][pscustomobject]$Capture,
+        [Parameter(Mandatory)][pscustomobject]$Scene,
+        [Parameter(Mandatory)][string]$OutputPath
+    )
+
+    Wait-ForTerminalText -Terminal $Capture.Terminal -ExpectedText 'ALM4Dataverse Setup -' | Out-Null
+    if (-not ($Scene.PSObject.Properties['HasPromptHelp'] -and -not $Scene.HasPromptHelp)) {
+        Wait-ForTerminalText -Terminal $Capture.Terminal -ExpectedText 'F1 for help' | Out-Null
+    }
+    Start-Sleep -Milliseconds 750
+    Invoke-CaptureDispatcherQueue
+    Invoke-CaptureRenderTick
+    Invoke-CaptureDispatcherQueue
+    Save-CaptureFrame -Window $Capture.Window -OutputPath $OutputPath
+}
+
 function Get-CaptureInputAction {
     [CmdletBinding()]
     [OutputType([object[]])]
@@ -4600,311 +4706,6 @@ function Get-CaptureInputAction {
     }
 
     return $actions.ToArray()
-}
-
-function Invoke-CaptureWalkthroughFrame {
-    [CmdletBinding(DefaultParameterSetName = 'Scene')]
-    param(
-        [Parameter(Mandatory)][string]$FfmpegExecutable,
-        [Parameter(Mandatory)][string]$FontFamilyName,
-        [Parameter(Mandatory)][string]$WorkingDirectory,
-        [Parameter(Mandatory)][string]$OutputPath,
-        [Parameter(Mandatory, ParameterSetName = 'Intro')][string]$LogoPath,
-        [Parameter(Mandatory, ParameterSetName = 'Intro')][string]$Title,
-        [Parameter(Mandatory, ParameterSetName = 'Intro')][string]$Subtitle,
-        [Parameter(Mandatory, ParameterSetName = 'Scene')][string]$SourceImagePath,
-        [Parameter(Mandatory, ParameterSetName = 'Scene')][ValidateNotNullOrEmpty()][string[]]$CaptionLines
-    )
-
-    if ($PSCmdlet.ParameterSetName -eq 'Intro') {
-        $titlePath = Join-Path $WorkingDirectory 'walkthrough-title.txt'
-        $subtitlePath = Join-Path $WorkingDirectory 'walkthrough-subtitle.txt'
-        $utf8WithoutBom = [System.Text.UTF8Encoding]::new($false)
-        [System.IO.File]::WriteAllText($titlePath, $Title, $utf8WithoutBom)
-        [System.IO.File]::WriteAllText($subtitlePath, $Subtitle, $utf8WithoutBom)
-
-        $backgroundInput = 'color=c=0xffffff:s={0}x{1}:r=1' -f `
-            $script:CaptureWalkthroughWidth, $script:CaptureWalkthroughHeight
-        $filter = "[1:v]scale=760:-1[logo];[0:v][logo]overlay=(W-w)/2:240,drawbox=x=390:y=470:w=420:h=4:color=0x2ea96b:t=fill,drawtext=font='$FontFamilyName':textfile='walkthrough-title.txt':fontcolor=0x101820:fontsize=38:x=(w-text_w)/2:y=520,drawtext=font='$FontFamilyName':textfile='walkthrough-subtitle.txt':fontcolor=0x4b5563:fontsize=18:x=(w-text_w)/2:y=580[intro]"
-        $arguments = @(
-            '-hide_banner', '-loglevel', 'error', '-y',
-            '-f', 'lavfi', '-i', $backgroundInput,
-            '-i', $LogoPath,
-            '-filter_complex', $filter,
-            '-map', '[intro]',
-            '-frames:v', '1',
-            '-update', '1',
-            $OutputPath
-        )
-        $operation = 'setup walkthrough intro frame'
-    }
-    else {
-        $captionPath = Join-Path $WorkingDirectory 'walkthrough-caption.txt'
-        [System.IO.File]::WriteAllLines(
-            $captionPath,
-            $CaptionLines,
-            [System.Text.UTF8Encoding]::new($false)
-        )
-
-        $paddingX = [int](($script:CaptureWalkthroughWidth - $script:CaptureWalkthroughContentWidth) / 2)
-        $footerDividerY = $script:CaptureWalkthroughHeight - $script:CaptureWalkthroughFooterHeight
-        $captionY = $script:CaptureWalkthroughContentHeight + 4
-        $filter = 'scale={0}:{1}:force_original_aspect_ratio=decrease,pad={0}:{1}:(ow-iw)/2:(oh-ih)/2:color=0xffffff,pad={2}:{3}:{4}:0:color=0xffffff,drawbox=x=0:y={6}:w={2}:h={5}:color=0xffffff@0.85:t=fill,drawbox=x=0:y={6}:w={2}:h=5:color=0x2ea96b:t=fill,drawtext=font=''{7}'':textfile=''walkthrough-caption.txt'':fontcolor=0x101820:fontsize=26:x=(w-text_w)/2:y={8}:line_spacing=4' -f `
-            $script:CaptureWalkthroughContentWidth,
-            $script:CaptureWalkthroughContentHeight,
-            $script:CaptureWalkthroughWidth,
-            $script:CaptureWalkthroughHeight,
-            $paddingX,
-            $script:CaptureWalkthroughFooterHeight,
-            $footerDividerY,
-            $FontFamilyName,
-            $captionY
-        $arguments = @(
-            '-hide_banner', '-loglevel', 'error', '-y',
-            '-i', $SourceImagePath,
-            '-vf', $filter,
-            '-frames:v', '1',
-            '-update', '1',
-            $OutputPath
-        )
-        $operation = 'setup walkthrough scene frame'
-    }
-
-    Invoke-CaptureProcess `
-        -ExecutablePath $FfmpegExecutable `
-        -Arguments $arguments `
-        -WorkingDirectory $WorkingDirectory `
-        -Operation $operation
-    if (-not (Test-Path -LiteralPath $OutputPath -PathType Leaf)) {
-        throw "FFmpeg did not create the setup walkthrough frame '$OutputPath'."
-    }
-}
-
-function Invoke-CaptureWalkthrough {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][string]$RepositoryRoot,
-        [Parameter(Mandatory)][string]$ScreenshotDirectory,
-        [Parameter(Mandatory)][string]$FfmpegExecutable,
-        [Parameter(Mandatory)][string]$FontFamilyName,
-        [Parameter()][string]$ConPtyLibraryPath
-    )
-
-    $steps = @(Get-CaptureWalkthroughStep)
-    $availableSceneNames = @(Get-CaptureScene | ForEach-Object Name)
-    foreach ($step in $steps) {
-        if ($step.SceneName -notin $availableSceneNames) {
-            throw "Setup walkthrough references unknown screenshot scene '$($step.SceneName)'."
-        }
-    }
-
-    $logoPath = Join-Path $RepositoryRoot 'logo.png'
-    if (-not (Test-Path -LiteralPath $logoPath -PathType Leaf)) {
-        throw "Setup walkthrough logo '$logoPath' was not found."
-    }
-
-    $temporaryDirectory = Join-Path ([System.IO.Path]::GetTempPath()) (
-        'alm4dataverse-setup-walkthrough-' + [guid]::NewGuid().ToString('N')
-    )
-    [System.IO.Directory]::CreateDirectory($temporaryDirectory) | Out-Null
-    try {
-        $frameNumber = 0
-        $frameManifestLines = [System.Collections.Generic.List[string]]::new()
-        $frameManifestLines.Add('ffconcat version 1.0')
-        $introFramePath = Join-Path $temporaryDirectory ('frame-{0:D3}.png' -f $frameNumber)
-        Invoke-CaptureWalkthroughFrame `
-            -FfmpegExecutable $FfmpegExecutable `
-            -FontFamilyName $FontFamilyName `
-            -WorkingDirectory $temporaryDirectory `
-            -OutputPath $introFramePath `
-            -LogoPath $logoPath `
-            -Title 'ALM4Dataverse  - automated setup' `
-            -Subtitle 'the easiest way to get powerful ALM for Dataverse/D365/Power Platform set up in minutes'
-        $frameManifestLines.Add("file '$([System.IO.Path]::GetFileName($introFramePath))'")
-        $frameManifestLines.Add(
-            [string]::Format(
-                [System.Globalization.CultureInfo]::InvariantCulture,
-                'duration {0:0.#########}',
-                $script:CaptureWalkthroughDwellSeconds
-            )
-        )
-
-        $stepNumber = 0
-        foreach ($step in $steps) {
-            $stepNumber++
-            $screenshotPath = Join-Path $ScreenshotDirectory "$($step.SceneName).png"
-            if (-not (Test-Path -LiteralPath $screenshotPath -PathType Leaf)) {
-                throw "Setup walkthrough screenshot '$screenshotPath' was not found. Run a full screenshot capture first."
-            }
-
-            $sceneDefinition = @(Resolve-CaptureScene -SceneName $step.SceneName)[0]
-            $expectedText = if ($step.PSObject.Properties['ExpectedText']) {
-                [string]$step.ExpectedText
-            }
-            else {
-                [string]$sceneDefinition.ExpectedText
-            }
-            $interactions = if ($step.PSObject.Properties['Interactions']) {
-                @($step.Interactions)
-            }
-            else {
-                @($sceneDefinition.Interactions)
-            }
-            $captureInitialFrame = if ($step.PSObject.Properties['CaptureInitialFrame']) {
-                [bool]$step.CaptureInitialFrame
-            }
-            else {
-                $true
-            }
-            $captureFinalFrame = if ($step.PSObject.Properties['CaptureFinalFrame']) {
-                [bool]$step.CaptureFinalFrame
-            }
-            else {
-                $true
-            }
-            $hasPromptHelp = $true
-            if ($sceneDefinition.PSObject.Properties['HasPromptHelp']) {
-                $hasPromptHelp = [bool]$sceneDefinition.HasPromptHelp
-            }
-            if ($step.PSObject.Properties['HasPromptHelp']) {
-                $hasPromptHelp = [bool]$step.HasPromptHelp
-            }
-
-            $walkthroughScene = [pscustomobject]@{
-                Name = $sceneDefinition.Name
-                Provider = $sceneDefinition.Provider
-                ExpectedText = $expectedText
-                Rows = $sceneDefinition.Rows
-                Interactions = $interactions
-                CaptureInitialFrame = $captureInitialFrame
-                CaptureFinalFrame = $captureFinalFrame
-                HasPromptHelp = $hasPromptHelp
-            }
-            $frameOutputDirectory = Join-Path $temporaryDirectory ('scene-{0:D3}' -f $stepNumber)
-            $sceneOutputPath = Join-Path $temporaryDirectory ('scene-output-{0:D3}.png' -f $stepNumber)
-            Invoke-CaptureScene `
-                -Scene $walkthroughScene `
-                -RepositoryRoot $RepositoryRoot `
-                -OutputPath $sceneOutputPath `
-                -FontFamilyName $FontFamilyName `
-                -ConPtyLibraryPath $ConPtyLibraryPath `
-                -FrameOutputDirectory $frameOutputDirectory
-
-            $capturedFrames = @(
-                Get-ChildItem -LiteralPath $frameOutputDirectory -Filter 'checkpoint-*.png' -File |
-                    Sort-Object Name
-            )
-            if ($capturedFrames.Count -eq 0) {
-                throw "No terminal checkpoints were captured for walkthrough scene '$($step.SceneName)'."
-            }
-
-            foreach ($capturedFrame in $capturedFrames) {
-                $typingMarkerPath = [System.IO.Path]::ChangeExtension($capturedFrame.FullName, '.typing.txt')
-                $isTypingFrame = Test-Path -LiteralPath $typingMarkerPath -PathType Leaf
-                $frameDurationSeconds = if ($isTypingFrame) {
-                    $script:CaptureWalkthroughTypingFrameDurationSeconds
-                }
-                else {
-                    $script:CaptureWalkthroughDwellSeconds
-                }
-
-                $frameNumber++
-                $framePath = Join-Path $temporaryDirectory ('frame-{0:D3}.png' -f $frameNumber)
-                Invoke-CaptureWalkthroughFrame `
-                    -FfmpegExecutable $FfmpegExecutable `
-                    -FontFamilyName $FontFamilyName `
-                    -WorkingDirectory $temporaryDirectory `
-                    -OutputPath $framePath `
-                    -SourceImagePath $capturedFrame.FullName `
-                    -CaptionLines $step.CaptionLines
-                $frameManifestLines.Add("file '$([System.IO.Path]::GetFileName($framePath))'")
-                $frameManifestLines.Add(
-                    [string]::Format(
-                        [System.Globalization.CultureInfo]::InvariantCulture,
-                        'duration {0:0.#########}',
-                        $frameDurationSeconds
-                    )
-                )
-            }
-        }
-
-        if ($frameNumber -lt 1) {
-            throw 'No frames were captured for the setup walkthrough.'
-        }
-        $lastFramePath = Join-Path $temporaryDirectory ('frame-{0:D3}.png' -f $frameNumber)
-        $frameManifestLines.Add("file '$([System.IO.Path]::GetFileName($lastFramePath))'")
-        [System.IO.File]::WriteAllLines(
-            (Join-Path $temporaryDirectory 'walkthrough-frames.ffconcat'),
-            $frameManifestLines,
-            [System.Text.UTF8Encoding]::new($false)
-        )
-
-        $temporaryGifPath = Join-Path $temporaryDirectory 'setup-walkthrough.gif'
-        $paletteFilter = '[0:v]fps={0},split[palette_source][frame_source];[palette_source]palettegen=stats_mode=diff[palette];[frame_source][palette]paletteuse=dither=bayer:bayer_scale=3[gif]' -f `
-            $script:CaptureWalkthroughOutputFrameRate
-        $arguments = @(
-            '-hide_banner', '-loglevel', 'error', '-y',
-            '-f', 'concat',
-            '-safe', '0',
-            '-i', 'walkthrough-frames.ffconcat',
-            '-filter_complex', $paletteFilter,
-            '-map', '[gif]',
-            '-loop', '0',
-            $temporaryGifPath
-        )
-        Invoke-CaptureProcess `
-            -ExecutablePath $FfmpegExecutable `
-            -Arguments $arguments `
-            -WorkingDirectory $temporaryDirectory `
-            -Operation 'setup walkthrough GIF encoding'
-
-        $temporaryGif = Get-Item -LiteralPath $temporaryGifPath -ErrorAction Stop
-        if ($temporaryGif.Length -le 0) {
-            throw 'FFmpeg created an empty setup walkthrough GIF.'
-        }
-
-        $outputPath = Join-Path $RepositoryRoot $script:CaptureWalkthroughRelativePath
-        Move-Item -LiteralPath $temporaryGifPath -Destination $outputPath -Force
-        $relativeOutputPath = [System.IO.Path]::GetRelativePath($RepositoryRoot, $outputPath).Replace('\', '/')
-        Write-Output "Captured $relativeOutputPath."
-    }
-    finally {
-        if (Test-Path -LiteralPath $temporaryDirectory -PathType Container) {
-            try {
-                Remove-Item -LiteralPath $temporaryDirectory -Recurse -Force -ErrorAction Stop
-            }
-            catch {
-                Write-Warning "Could not remove temporary walkthrough files from '$temporaryDirectory': $($_.Exception.Message)"
-            }
-        }
-    }
-}
-
-function Save-CaptureSceneFrame {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][pscustomobject]$Capture,
-        [Parameter(Mandatory)][pscustomobject]$Scene,
-        [Parameter(Mandatory)][string]$OutputPath,
-        [Parameter()][switch]$TypingFrame
-    )
-
-    Wait-ForTerminalText -Terminal $Capture.Terminal -ExpectedText 'ALM4Dataverse Setup -' | Out-Null
-    if (-not ($Scene.PSObject.Properties['HasPromptHelp'] -and -not $Scene.HasPromptHelp)) {
-        Wait-ForTerminalText -Terminal $Capture.Terminal -ExpectedText 'F1 for help' | Out-Null
-    }
-    Start-Sleep -Milliseconds 750
-    Invoke-CaptureDispatcherQueue
-    Invoke-CaptureRenderTick
-    Invoke-CaptureDispatcherQueue
-    Save-CaptureFrame -Window $Capture.Window -OutputPath $OutputPath
-    if ($TypingFrame) {
-        [System.IO.File]::WriteAllText(
-            [System.IO.Path]::ChangeExtension($OutputPath, '.typing.txt'),
-            'typing',
-            [System.Text.UTF8Encoding]::new($false)
-        )
-    }
 }
 
 function Get-CaptureConsoleContentRowCount {
@@ -5078,7 +4879,6 @@ function Invoke-CaptureScene {
         [Parameter(Mandatory)][string]$OutputPath,
         [Parameter(Mandatory)][string]$FontFamilyName,
         [Parameter()][string]$ConPtyLibraryPath,
-        [Parameter()][string]$FrameOutputDirectory,
         [Parameter()][int]$Height = 0,
         [Parameter()][switch]$MeasureContentRows
     )
@@ -5091,82 +4891,15 @@ function Invoke-CaptureScene {
             -RepositoryRoot $RepositoryRoot `
             -ConPtyLibraryPath $ConPtyLibraryPath
 
-        $captureCheckpoints = -not [string]::IsNullOrWhiteSpace($FrameOutputDirectory)
-        $captureInitialFrame = $true
-        $captureFinalFrame = $true
-        if ($Scene.PSObject.Properties['CaptureInitialFrame']) {
-            $captureInitialFrame = [bool]$Scene.CaptureInitialFrame
-        }
-        if ($Scene.PSObject.Properties['CaptureFinalFrame']) {
-            $captureFinalFrame = [bool]$Scene.CaptureFinalFrame
-        }
         $interactions = @($Scene.Interactions)
-        $checkpointNumber = 0
-        if ($captureCheckpoints) {
-            [System.IO.Directory]::CreateDirectory($FrameOutputDirectory) | Out-Null
-            if ($interactions.Count -gt 0) {
-                Wait-ForTerminalText -Terminal $capture.Terminal -ExpectedText $interactions[0].WaitForText | Out-Null
-                if ($captureInitialFrame) {
-                    $checkpointNumber++
-                    Save-CaptureSceneFrame `
-                        -Capture $capture `
-                        -Scene $Scene `
-                        -OutputPath (Join-Path $FrameOutputDirectory ('checkpoint-{0:D3}.png' -f $checkpointNumber))
-                }
-            }
-        }
-
         for ($interactionIndex = 0; $interactionIndex -lt $interactions.Count; $interactionIndex++) {
             $interaction = $interactions[$interactionIndex]
-            if (-not $captureCheckpoints -or $interactionIndex -gt 0) {
-                Wait-ForTerminalText -Terminal $capture.Terminal -ExpectedText $interaction.WaitForText | Out-Null
-            }
+            Wait-ForTerminalText -Terminal $capture.Terminal -ExpectedText $interaction.WaitForText | Out-Null
             # Let the prompt finish its redraw before sending navigation keys; a
             # key sent during the redraw can be dropped and change the selection.
             Start-Sleep -Milliseconds 250
-            if ($captureCheckpoints) {
-                $inputActions = @(Get-CaptureInputAction -InputText ([string]$interaction.Input))
-                foreach ($inputAction in $inputActions) {
-                    if (-not $capture.Terminal.SendText($inputAction.InputText)) {
-                        throw "Could not send input to screenshot scene '$($Scene.Name)'."
-                    }
-                    if ($inputAction.IsTypingCharacter) {
-                        Start-Sleep -Milliseconds 250
-                        Invoke-CaptureDispatcherQueue
-                        $checkpointNumber++
-                        Save-CaptureSceneFrame `
-                            -Capture $capture `
-                            -Scene $Scene `
-                            -OutputPath (Join-Path $FrameOutputDirectory ('checkpoint-{0:D3}.png' -f $checkpointNumber)) `
-                            -TypingFrame
-                    }
-                }
-            }
-            elseif (-not $capture.Terminal.SendText($interaction.Input)) {
+            if (-not $capture.Terminal.SendText($interaction.Input)) {
                 throw "Could not send input to screenshot scene '$($Scene.Name)'."
-            }
-
-            if ($captureCheckpoints) {
-                Start-Sleep -Milliseconds 150
-                Invoke-CaptureDispatcherQueue
-                $nextExpectedText = if ($interactionIndex -lt ($interactions.Count - 1)) {
-                    $interactions[$interactionIndex + 1].WaitForText
-                }
-                else {
-                    $Scene.ExpectedText
-                }
-                Wait-ForTerminalText -Terminal $capture.Terminal -ExpectedText $nextExpectedText | Out-Null
-                if (
-                    $interactionIndex -lt ($interactions.Count - 1) -and
-                    $interaction.PSObject.Properties['CaptureAfter'] -and
-                    $interaction.CaptureAfter
-                ) {
-                    $checkpointNumber++
-                    Save-CaptureSceneFrame `
-                        -Capture $capture `
-                        -Scene $Scene `
-                        -OutputPath (Join-Path $FrameOutputDirectory ('checkpoint-{0:D3}.png' -f $checkpointNumber))
-                }
             }
         }
 
@@ -5178,13 +4911,6 @@ function Invoke-CaptureScene {
             Invoke-CaptureDispatcherQueue
             Save-CaptureFrame -Window $capture.Window -OutputPath $OutputPath
             return Get-CaptureConsoleContentRowCount -Lines @($capture.Terminal.ReadScreenText())
-        }
-        if ($captureCheckpoints -and $captureFinalFrame) {
-            $checkpointNumber++
-            Save-CaptureSceneFrame `
-                -Capture $capture `
-                -Scene $Scene `
-                -OutputPath (Join-Path $FrameOutputDirectory ('checkpoint-{0:D3}.png' -f $checkpointNumber))
         }
         Save-CaptureSceneFrame -Capture $capture -Scene $Scene -OutputPath $OutputPath
     }
@@ -5201,7 +4927,6 @@ function Invoke-CaptureScreenshotSet {
         [Parameter(Mandatory)][string]$RepositoryRoot,
         [Parameter(Mandatory)][pscustomobject[]]$Scenes,
         [Parameter(Mandatory)][string]$OutputDirectory,
-        [Parameter()][string]$FfmpegExecutable,
         [Parameter()][switch]$Console,
         [Parameter()][switch]$FullHeight,
         [Parameter()][int]$LineHeight = 0
@@ -5223,13 +4948,6 @@ function Invoke-CaptureScreenshotSet {
                 -WorkingDirectory $sceneWorkingDirectory
             $relativeOutputPath = [System.IO.Path]::GetRelativePath($RepositoryRoot, $outputPath).Replace('\', '/')
             Write-Output "Captured $relativeOutputPath."
-        }
-
-        if (-not [string]::IsNullOrWhiteSpace($FfmpegExecutable)) {
-            Invoke-CaptureWebWalkthrough `
-                -RepositoryRoot $RepositoryRoot `
-                -FfmpegExecutable $FfmpegExecutable `
-                -Runtime $webRuntime
         }
 
         return
@@ -5274,15 +4992,6 @@ function Invoke-CaptureScreenshotSet {
         $relativeOutputPath = [System.IO.Path]::GetRelativePath($RepositoryRoot, $outputPath).Replace('\', '/')
         Write-Output "Captured $relativeOutputPath."
     }
-
-    if (-not [string]::IsNullOrWhiteSpace($FfmpegExecutable)) {
-        Invoke-CaptureWalkthrough `
-            -RepositoryRoot $RepositoryRoot `
-            -ScreenshotDirectory $OutputDirectory `
-            -FfmpegExecutable $FfmpegExecutable `
-            -FontFamilyName $fontFamilyName `
-            -ConPtyLibraryPath $runtime.ConPtyLibraryPath
-    }
 }
 
 if ($MyInvocation.InvocationName -eq '.') {
@@ -5313,16 +5022,11 @@ $outputDirectory = if ([System.IO.Path]::IsPathRooted($outputRelativePath)) {
 else {
     Join-Path $repositoryRoot $outputRelativePath
 }
-$ffmpegExecutable = $null
-if (Test-CaptureWalkthroughEnabled -SceneName $Scene -SkipAnimation:($SkipAnimation -or $FullHeight)) {
-    $ffmpegExecutable = Get-CaptureFfmpegExecutable
-}
 
 Invoke-CaptureScreenshotSet `
     -RepositoryRoot $repositoryRoot `
     -Scenes $selectedScenes `
     -OutputDirectory $outputDirectory `
-    -FfmpegExecutable $ffmpegExecutable `
     -Console:$Console `
     -FullHeight:$FullHeight `
     -LineHeight $script:CaptureTerminalLineHeight

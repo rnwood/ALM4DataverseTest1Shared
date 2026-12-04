@@ -320,6 +320,202 @@ function Get-SetupDataEntriesFromConfig {
     return ConvertTo-SetupDataEntryArray -Data $configuration['data']
 }
 
+# The pipelines validate dataJobs.maxParallel as an Int32 from 1 to 8 and use 2 when
+# the key is missing, null or blank. Setup mirrors those checks so it cannot write a
+# value that EXPORT, BUILD or DEPLOY would reject.
+$script:SetupDataJobMinMaxParallel = 1
+$script:SetupDataJobMaxMaxParallel = 8
+$script:SetupDataJobDefaultMaxParallel = 2
+
+function Get-SetupDataJobSettings {
+    <#
+    .SYNOPSIS
+        Reads the dataJobs scheduler settings from an imported alm-config.psd1 hashtable.
+    .DESCRIPTION
+        MaxParallel is the explicit concurrency limit, or null when the key is missing,
+        null or blank and the shared default applies. An unsupported committed value is
+        retained in MaxParallelRaw with MaxParallelError so setup can report it and
+        refuse to publish instead of silently replacing hand-edited configuration.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Returns the data job scheduler settings collection consumed by the setup editors.')]
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter()][AllowNull()][System.Collections.IDictionary]$Config)
+
+    $settings = [pscustomobject]@{
+        MaxParallel      = $null
+        MaxParallelRaw   = $null
+        MaxParallelError = ''
+    }
+    if ($null -eq $Config -or -not $Config.Contains('dataJobs') -or $null -eq $Config['dataJobs']) {
+        return $settings
+    }
+
+    $dataJobs = $Config['dataJobs']
+    if ($dataJobs -isnot [System.Collections.IDictionary]) {
+        $settings.MaxParallelRaw = $dataJobs
+        $settings.MaxParallelError = 'dataJobs must be a hashtable.'
+        return $settings
+    }
+    if (-not $dataJobs.Contains('maxParallel') -or $null -eq $dataJobs['maxParallel']) {
+        return $settings
+    }
+
+    $configuredValue = $dataJobs['maxParallel']
+    if ($configuredValue -is [string] -and [string]::IsNullOrEmpty($configuredValue)) {
+        return $settings
+    }
+
+    $settings.MaxParallelRaw = $configuredValue
+    if (
+        $configuredValue -is [int] -and
+        $configuredValue -ge $script:SetupDataJobMinMaxParallel -and
+        $configuredValue -le $script:SetupDataJobMaxMaxParallel
+    ) {
+        $settings.MaxParallel = $configuredValue
+    }
+    else {
+        $displayValue = if ($configuredValue -is [ValueType]) { [string]$configuredValue } else { 'a non-scalar value' }
+        $settings.MaxParallelError = "dataJobs.maxParallel must be an integer between 1 and 8; found '$displayValue'."
+    }
+    return $settings
+}
+
+function Get-SetupDataJobSettingsFromConfig {
+    <#
+    .SYNOPSIS
+        Reads the committed dataJobs scheduler settings for the setup editor.
+    .DESCRIPTION
+        A missing file reports the shared defaults. Import errors propagate with setup
+        context through Get-AlmConfigForSetup.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][string]$ConfigPath)
+
+    if (-not (Test-Path -LiteralPath $ConfigPath)) {
+        return Get-SetupDataJobSettings -Config $null
+    }
+    return Get-SetupDataJobSettings -Config (Get-AlmConfigForSetup -ConfigPath $ConfigPath)
+}
+
+function Copy-SetupDataJobSettings {
+    # Copies the editable scheduler fields so an editor can compare its result with
+    # the state it opened without sharing mutable references.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Copies the data job scheduler settings collection consumed by the setup editors.')]
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter()][AllowNull()]$Settings)
+
+    return [pscustomobject]@{
+        MaxParallel      = Get-OptionalObjectPropertyValue -InputObject $Settings -PropertyName 'MaxParallel'
+        MaxParallelRaw   = Get-OptionalObjectPropertyValue -InputObject $Settings -PropertyName 'MaxParallelRaw'
+        MaxParallelError = [string](Get-OptionalObjectPropertyValue -InputObject $Settings -PropertyName 'MaxParallelError')
+    }
+}
+
+function Get-SetupDataJobEffectiveMaxParallel {
+    # Returns the value the pipelines use: the explicit limit or the shared default.
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([Parameter()][AllowNull()]$Settings)
+
+    $maxParallel = Get-OptionalObjectPropertyValue -InputObject $Settings -PropertyName 'MaxParallel'
+    if ($null -eq $maxParallel) {
+        return $script:SetupDataJobDefaultMaxParallel
+    }
+    return [int]$maxParallel
+}
+
+function Get-SetupDataJobSettingError {
+    <#
+    .SYNOPSIS
+        Returns the validation error for a scheduler settings value, or an empty string.
+    .DESCRIPTION
+        Reports an unsupported committed value retained by Get-SetupDataJobSettings and
+        validates values supplied by an editor with the same Int32 range the pipelines
+        enforce.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter()][AllowNull()]$Settings)
+
+    if ($null -eq $Settings) {
+        return ''
+    }
+    $committedError = [string](Get-OptionalObjectPropertyValue -InputObject $Settings -PropertyName 'MaxParallelError')
+    if (-not [string]::IsNullOrWhiteSpace($committedError)) {
+        return $committedError
+    }
+    $maxParallel = Get-OptionalObjectPropertyValue -InputObject $Settings -PropertyName 'MaxParallel'
+    if ($null -eq $maxParallel) {
+        return ''
+    }
+    if (
+        $maxParallel -isnot [int] -or
+        $maxParallel -lt $script:SetupDataJobMinMaxParallel -or
+        $maxParallel -gt $script:SetupDataJobMaxMaxParallel
+    ) {
+        return "dataJobs.maxParallel must be an integer between $($script:SetupDataJobMinMaxParallel) and $($script:SetupDataJobMaxMaxParallel)."
+    }
+    return ''
+}
+
+function Test-SetupDataJobSettingsEqual {
+    # Compares the explicit limit only: null means the shared default applies, which
+    # differs from writing the same value explicitly so a reset still changes the file.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter()][AllowNull()]$Original,
+        [Parameter()][AllowNull()]$Proposed
+    )
+
+    $originalValue = Get-OptionalObjectPropertyValue -InputObject $Original -PropertyName 'MaxParallel'
+    $proposedValue = Get-OptionalObjectPropertyValue -InputObject $Proposed -PropertyName 'MaxParallel'
+    if ($null -eq $originalValue -and $null -eq $proposedValue) {
+        return $true
+    }
+    if ($null -eq $originalValue -or $null -eq $proposedValue) {
+        return $false
+    }
+    return ($originalValue -is [int] -and $proposedValue -is [int] -and $originalValue -eq $proposedValue)
+}
+
+function Get-SetupDataJobSettingsValueLabel {
+    # Formats the explicit limit for menu rows, including invalid committed values.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter()][AllowNull()]$Settings)
+
+    if (-not [string]::IsNullOrWhiteSpace((Get-SetupDataJobSettingError -Settings $Settings))) {
+        return 'invalid (expected 1 through 8)'
+    }
+    $maxParallel = Get-SetupDataJobEffectiveMaxParallel -Settings $Settings
+    if ($maxParallel -eq 1) {
+        return '1 (sequential)'
+    }
+    if ($null -eq (Get-OptionalObjectPropertyValue -InputObject $Settings -PropertyName 'MaxParallel')) {
+        return "$maxParallel (default)"
+    }
+    return [string]$maxParallel
+}
+
+function Get-SetupDataJobSettingsSummary {
+    <#
+    .SYNOPSIS
+        Summarises the scheduler limit for the setup map and preview.
+    .DESCRIPTION
+        Shows whether the limit is the shared default or an explicit override and calls
+        out the sequential mode so the data summary identifies the effective behavior.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter()][AllowNull()]$Settings)
+
+    return "max parallel data jobs: $(Get-SetupDataJobSettingsValueLabel -Settings $Settings)"
+}
+
 function ConvertFrom-SetupDataText {
     <#
     .SYNOPSIS
@@ -532,35 +728,264 @@ function Set-AlmConfigDataInFile {
     return $hasChanges
 }
 
-function Get-SetupDataConfigSummary {
+function Set-AlmConfigDataJobSettingsInFile {
+    <#
+    .SYNOPSIS
+        Writes dataJobs.maxParallel without rewriting other scheduler settings.
+    .DESCRIPTION
+        Updates only the maxParallel key inside a root dataJobs hashtable so other
+        scheduler keys, comments and unrelated configuration remain. A null MaxParallel
+        removes the key so the shared default applies again. A missing dataJobs block or
+        a non-hashtable value is replaced. Missing files require CreateIfMissing and use
+        TemplatePath when supplied. Unsupported values throw before I/O; writes are not
+        transactional. Returns whether the file text changed.
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][string]$ConfigPath,
+        [Parameter()][AllowNull()]$Settings,
+        [Parameter()][switch]$CreateIfMissing,
+        [Parameter()][string]$TemplatePath
+    )
+
+    if (-not $PSCmdlet.ShouldProcess($ConfigPath, 'Update data job scheduling')) { return $false }
+
+    $settingError = Get-SetupDataJobSettingError -Settings $Settings
+    if (-not [string]::IsNullOrWhiteSpace($settingError)) {
+        throw $settingError
+    }
+    $maxParallel = Get-OptionalObjectPropertyValue -InputObject $Settings -PropertyName 'MaxParallel'
+
+    if (-not (Test-Path -LiteralPath $ConfigPath)) {
+        if (-not $CreateIfMissing) {
+            throw "alm-config.psd1 not found: $ConfigPath"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($TemplatePath) -and (Test-Path -LiteralPath $TemplatePath)) {
+            Copy-Item -LiteralPath $TemplatePath -Destination $ConfigPath -Force
+        }
+        else {
+            Set-Content -LiteralPath $ConfigPath -Value "@{`n}`n" -NoNewline
+        }
+    }
+
+    $configContent = Get-Content -LiteralPath $ConfigPath -Raw
+    $currentSettings = Get-SetupDataJobSettings -Config (Get-AlmConfigForSetup -ConfigPath $ConfigPath)
+    if (
+        [string]::IsNullOrWhiteSpace($currentSettings.MaxParallelError) -and
+        (Test-SetupDataJobSettingsEqual -Original $currentSettings -Proposed $Settings)
+    ) {
+        return $false
+    }
+
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($configContent, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors -and $parseErrors.Count -gt 0) {
+        throw "Could not parse existing alm-config.psd1 '$ConfigPath': $($parseErrors[0].Message)"
+    }
+    $rootHashtable = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.HashtableAst]
+        }, $false)
+    if (-not $rootHashtable) {
+        throw "Could not find the root hashtable in '$ConfigPath'."
+    }
+
+    $lineEnding = if ($configContent -match "`r`n") { "`r`n" } else { "`n" }
+    $rootIndent = '    '
+    if (@($rootHashtable.KeyValuePairs).Count -gt 0) {
+        $rootIndent = Get-SetupConfigSourceLineIndent -Content $configContent -Offset $rootHashtable.KeyValuePairs[0].Item1.Extent.StartOffset
+        if ($null -eq $rootIndent) { $rootIndent = '    ' }
+    }
+    $nestedIndent = "$rootIndent    "
+
+    $dataJobsEntry = $rootHashtable.KeyValuePairs | Where-Object {
+        $_.Item1.Extent.Text.Trim().Trim("'").Trim('"') -ieq 'dataJobs'
+    } | Select-Object -First 1
+    $dataJobsHashtable = if ($dataJobsEntry) {
+        $dataJobsEntry.Item2.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.HashtableAst]
+            }, $false)
+    }
+    else {
+        $null
+    }
+    $maxParallelEntry = if ($dataJobsHashtable) {
+        $dataJobsHashtable.KeyValuePairs | Where-Object {
+            $_.Item1.Extent.Text.Trim().Trim("'").Trim('"') -ieq 'maxParallel'
+        } | Select-Object -First 1
+    }
+    else {
+        $null
+    }
+
+    if ($null -eq $maxParallel) {
+        if (-not $maxParallelEntry) {
+            return $false
+        }
+        $removal = Get-SetupConfigHashtableEntryRemovalExtent -Content $configContent -Entry $maxParallelEntry
+        $updatedContent = $configContent.Substring(0, $removal.StartOffset) + $configContent.Substring($removal.EndOffset)
+    }
+    elseif (-not $dataJobsHashtable) {
+        $dataJobsBlock = "@{$lineEnding${nestedIndent}maxParallel = $maxParallel$lineEnding$rootIndent}"
+        if ($dataJobsEntry) {
+            $valueExtent = $dataJobsEntry.Item2.Extent
+            $updatedContent = $configContent.Substring(0, $valueExtent.StartOffset) + $dataJobsBlock + $configContent.Substring($valueExtent.EndOffset)
+        }
+        else {
+            $insertOffset = $rootHashtable.Extent.EndOffset - 1
+            $prefix = if ($insertOffset -gt 0 -and $configContent.Substring(0, $insertOffset).EndsWith($lineEnding)) { '' } else { $lineEnding }
+            $insertText = "$prefix$rootIndent dataJobs = $dataJobsBlock$lineEnding"
+            $updatedContent = $configContent.Substring(0, $insertOffset) + $insertText + $configContent.Substring($insertOffset)
+        }
+    }
+    elseif ($maxParallelEntry) {
+        $valueExtent = $maxParallelEntry.Item2.Extent
+        $updatedContent = $configContent.Substring(0, $valueExtent.StartOffset) + [string]$maxParallel + $configContent.Substring($valueExtent.EndOffset)
+    }
+    else {
+        $insertOffset = $dataJobsHashtable.Extent.EndOffset - 1
+        $closingLineIndent = Get-SetupConfigSourceLineIndent -Content $configContent -Offset $insertOffset
+        if ($null -ne $closingLineIndent) {
+            $lineStart = $insertOffset - $closingLineIndent.Length
+            $insertText = "${nestedIndent}maxParallel = $maxParallel$lineEnding"
+            $updatedContent = $configContent.Substring(0, $lineStart) + $insertText + $configContent.Substring($lineStart)
+        }
+        else {
+            $prefix = if ($insertOffset -gt 0 -and $configContent.Substring(0, $insertOffset).EndsWith($lineEnding)) { '' } else { $lineEnding }
+            $insertText = "$prefix${nestedIndent}maxParallel = $maxParallel$lineEnding"
+            $updatedContent = $configContent.Substring(0, $insertOffset) + $insertText + $configContent.Substring($insertOffset)
+        }
+    }
+
+    $hasChanges = ($updatedContent -ne $configContent)
+    if ($hasChanges) {
+        Set-Content -LiteralPath $ConfigPath -Value $updatedContent -NoNewline
+    }
+    return $hasChanges
+}
+
+function Get-SetupConfigSourceLineIndent {
+    <#
+    .SYNOPSIS
+        Returns the indentation of the line containing an offset.
+    .DESCRIPTION
+        Returns whitespace when the text before the offset on its line is only
+        indentation; returns null when the offset follows other content. Callers use it
+        to insert settings at the indentation already used by the surrounding block.
+    #>
     [CmdletBinding()]
     [OutputType([string])]
-    param([Parameter()][AllowEmptyCollection()][object[]]$Entries = @())
+    param(
+        [Parameter(Mandatory)][string]$Content,
+        [Parameter(Mandatory)][int]$Offset
+    )
 
+    $lineStart = $Content.LastIndexOf("`n", [Math]::Max(0, $Offset - 1))
+    $lineStart = if ($lineStart -ge 0) { $lineStart + 1 } else { 0 }
+    $prefix = $Content.Substring($lineStart, $Offset - $lineStart)
+    if ($prefix -match '^[ \t]*$') {
+        return $prefix
+    }
+    return $null
+}
+
+function Get-SetupConfigHashtableEntryRemovalExtent {
+    <#
+    .SYNOPSIS
+        Returns the text range that removes one hashtable key/value entry.
+    .DESCRIPTION
+        Includes the entry's leading indentation, any same-line comment, the separator
+        and the line ending so removing a key leaves no blank line or trailing spaces.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][string]$Content,
+        [Parameter(Mandatory)]$Entry
+    )
+
+    $startOffset = $Entry.Item1.Extent.StartOffset
+    $lineStart = $Content.LastIndexOf("`n", [Math]::Max(0, $startOffset - 1))
+    $lineStart = if ($lineStart -ge 0) { $lineStart + 1 } else { 0 }
+    $prefixText = $Content.Substring($lineStart, $startOffset - $lineStart)
+    if ($prefixText -match '^[ \t]*$') {
+        $startOffset = $lineStart
+    }
+
+    $endOffset = $Entry.Item2.Extent.EndOffset
+    while ($endOffset -lt $Content.Length -and ($Content[$endOffset] -eq ' ' -or $Content[$endOffset] -eq "`t")) {
+        $endOffset++
+    }
+    if ($endOffset -lt $Content.Length -and $Content[$endOffset] -eq '#') {
+        $commentEnd = $Content.IndexOf("`n", $endOffset)
+        $endOffset = if ($commentEnd -lt 0) { $Content.Length } else { $commentEnd }
+    }
+    if ($endOffset -lt $Content.Length -and ($Content[$endOffset] -eq ',' -or $Content[$endOffset] -eq ';')) {
+        $endOffset++
+    }
+    while ($endOffset -lt $Content.Length -and ($Content[$endOffset] -eq ' ' -or $Content[$endOffset] -eq "`t")) {
+        $endOffset++
+    }
+    if ($endOffset -lt $Content.Length -and $Content[$endOffset] -eq "`r") {
+        $endOffset++
+    }
+    if ($endOffset -lt $Content.Length -and $Content[$endOffset] -eq "`n") {
+        $endOffset++
+    }
+
+    return [pscustomobject]@{
+        StartOffset = $startOffset
+        EndOffset   = $endOffset
+    }
+}
+
+function Get-SetupDataConfigSummary {
+    <#
+    .SYNOPSIS
+        Summarises the configured data entries and scheduler limit.
+    .DESCRIPTION
+        The summary appears on the setup map and preview, so it always reports the
+        effective dataJobs.maxParallel value even when no entries are configured yet.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter()][AllowEmptyCollection()][object[]]$Entries = @(),
+        [Parameter()][AllowNull()]$JobSettings
+    )
+
+    $jobSettingsText = Get-SetupDataJobSettingsSummary -Settings $JobSettings
     $count = @($Entries).Count
     if ($count -eq 0) {
-        return 'Not configured'
+        return "Not configured; $jobSettingsText"
     }
     if ($count -eq 1) {
-        return "1 entry: $(Get-SetupDataEntryLabel -Entry $Entries[0])"
+        return "1 entry: $(Get-SetupDataEntryLabel -Entry $Entries[0]); $jobSettingsText"
     }
     $firstNames = @($Entries | Select-Object -First 2 | ForEach-Object { Get-SetupDataJobName -Entry $_ })
-    return "$count entries: $($firstNames -join ', ')"
+    return "$count entries: $($firstNames -join ', '); $jobSettingsText"
 }
 
 function Get-SetupDataMenuItems {
     <#
     .SYNOPSIS
-        Creates selectable entries for configured data jobs and adding another job.
+        Creates selectable entries for configured data jobs, scheduling and adding another job.
     .DESCRIPTION
-        Lists each data entry in configuration order and always appends an Add data
-        entry action. Selecting an entry opens its focused editor; the Add action
-        starts the data editor at its add flow.
+        Lists each data entry in configuration order, then the Advanced settings row that
+        opens the dataJobs scheduler editor, and always appends an Add data entry action.
+        Selecting an entry opens its focused editor; the Add action starts the data editor
+        at its add flow.
     #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Returns selectable menu items for the configured data entries collection.')]
     [CmdletBinding()]
     [OutputType([object[]])]
-    param([Parameter()][AllowEmptyCollection()][object[]]$Entries = @())
+    param(
+        [Parameter()][AllowEmptyCollection()][object[]]$Entries = @(),
+        [Parameter()][AllowNull()]$JobSettings
+    )
 
     $menuItems = @()
     foreach ($entry in @($Entries)) {
@@ -579,6 +1004,14 @@ function Get-SetupDataMenuItems {
         }
     }
 
+    $menuItems += [pscustomobject]@{
+        Label  = "Advanced settings - $(Get-SetupDataJobSettingsSummary -Settings $JobSettings)"
+        Depth  = 1
+        Icon   = 'settings'
+        Target = [pscustomobject]@{
+            Kind = 'DataAdvancedSettings'
+        }
+    }
     $menuItems += [pscustomobject]@{
         Label  = 'Add a data entry'
         Depth  = 1
@@ -1072,6 +1505,385 @@ function Read-SetupDataDependency {
     }
 }
 
+function ConvertFrom-SetupDataPowerShellValue {
+    <#
+    .SYNOPSIS
+        Parses a typed PowerShell data value without executing it.
+    .DESCRIPTION
+        Wraps the text in a temporary data file so Import-PowerShellDataFile supplies
+        hashtables, arrays, scriptblocks and literals. Scriptblocks come back as data
+        values and are never invoked here.
+    #>
+    [CmdletBinding()]
+    [OutputType([object])]
+    param([Parameter()][AllowEmptyString()][string]$Text = '')
+
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    return ConvertFrom-AlmSetupPowerShellDataValue -Text $Text
+}
+
+function Format-SetupDataFieldValue {
+    # Formats a configured entry value for a menu row.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter()][AllowNull()][object]$Value)
+
+    if ($null -eq $Value) { return 'not set' }
+    if ($Value -is [bool]) { return $(if ($Value) { '$true' } else { '$false' }) }
+    if ($Value -is [scriptblock]) { return 'custom scriptblock' }
+    if ($Value -is [System.Collections.IList] -and $Value -isnot [string]) {
+        if ($Value.Count -eq 0) { return 'none' }
+        return (@($Value | ForEach-Object { Format-SetupDataFieldValue -Value $_ }) -join ', ')
+    }
+    if ($Value -is [System.Collections.IDictionary]) {
+        if ($Value.Count -eq 0) { return 'none' }
+        return (@($Value.Keys | ForEach-Object { "$_=$($Value[$_])" }) -join '; ')
+    }
+    return [string]$Value
+}
+
+function Read-SetupDataStringListField {
+    # Reads a comma-separated list into a string array; blank removes the property.
+    [CmdletBinding()]
+    [OutputType([string[]], [object[]])]
+    param(
+        [Parameter()][AllowNull()]$Entry,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter()][string[]]$Guidance = @()
+    )
+
+    $existing = Get-SetupDataValue -Entry $Entry -Name $Name
+    $defaultText = if ($null -eq $existing -or @($existing).Count -eq 0) { '' } else { @($existing) -join ', ' }
+    $value = Read-TextWithDefault `
+        -Prompt "$Label (comma-separated; enter --remove-- to remove the setting)" `
+        -DefaultValue $defaultText `
+        -AllowEmpty `
+        -PromptGuidanceLines (@($Guidance) + @('Enter --remove-- to remove the override.'))
+    if ($null -eq $value -or [string]::IsNullOrWhiteSpace($value) -or $value.Trim() -ieq '--remove--') { return @() }
+    return @($value.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+function Read-SetupDataBooleanField {
+    <#
+    .SYNOPSIS
+        Reads a tri-state Boolean field and reports which state was chosen.
+    .DESCRIPTION
+        Returns a record with Provided=$false when the setting should inherit its
+        runtime default, otherwise Provided=$true and Value as the chosen Boolean.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter()][AllowNull()]$Entry,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter()][string]$Description = ''
+    )
+
+    $existing = Get-SetupDataValue -Entry $Entry -Name $Name
+    $currentText = if ($null -eq $existing) { 'not set' } else { Format-SetupDataFieldValue -Value $existing }
+    $items = @(
+        "${Label}: use the default"
+        "${Label}: " + '$true'
+        "${Label}: " + '$false'
+    )
+    $selection = Select-FromMenu `
+        -Title "$Label (current: $currentText)" `
+        -Items $items `
+        -PromptGuidanceLines @(
+            $(if ([string]::IsNullOrWhiteSpace($Description)) { 'Leave the setting unset to keep the runtime default.' } else { $Description })
+        )
+    if ($null -eq $selection) { return $null }
+    switch ($selection) {
+        0 { return [pscustomobject]@{ Provided = $false; Value = $null } }
+        1 { return [pscustomobject]@{ Provided = $true; Value = $true } }
+        default { return [pscustomobject]@{ Provided = $true; Value = $false } }
+    }
+}
+
+function Read-SetupDataDataValueField {
+    <#
+    .SYNOPSIS
+        Reads one PowerShell data value for an advanced data entry field.
+    .DESCRIPTION
+        The current value is prefilled as a data literal. Blank input removes the
+        property. Invalid data keeps the previous value and returns a status that lets
+        the caller continue the menu.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter()][AllowNull()]$Entry,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter(Mandatory)][string]$TypeDescription,
+        [Parameter()][string[]]$Guidance = @()
+    )
+
+    $existing = Get-SetupDataValue -Entry $Entry -Name $Name
+    $defaultText = if ($null -eq $existing) { '' } else { ConvertTo-SetupPowerShellDataLiteral -Value $existing }
+    $text = Read-MultilineText `
+        -Prompt "$Label (PowerShell data value)" `
+        -DefaultValue $defaultText `
+        -AllowEmpty `
+        -PromptGuidanceLines (@(
+                "Enter $TypeDescription. Enter --remove-- on the first line to remove the setting."
+            ) + @($Guidance))
+    if ($null -eq $text) { return [pscustomobject]@{ Changed = $false; Remove = $false; Value = $null } }
+    $trimmed = $text.Trim()
+    if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed -ieq '--remove--') {
+        return [pscustomobject]@{ Changed = $true; Remove = $true; Value = $null }
+    }
+    try {
+        $value = ConvertFrom-SetupDataPowerShellValue -Text $trimmed
+    }
+    catch {
+        Write-Host "The value could not be read as PowerShell data: $($_.Exception.Message) The setting was not changed." -ForegroundColor Yellow
+        return [pscustomobject]@{ Changed = $false; Remove = $false; Value = $null }
+    }
+    return [pscustomobject]@{ Changed = $true; Remove = $false; Value = $value }
+}
+
+function Invoke-SetupDataAdvancedFieldEditor {
+    <#
+    .SYNOPSIS
+        Edits advanced query, matching, deletion and cmdlet parameter fields.
+    .DESCRIPTION
+        Each row shows the current value. Typed fields validate before replacing the
+        value, and --remove-- removes an override. Nested arrays and hashtables use
+        PowerShell data text so a fallback match set or grouped filter remains possible
+        without the raw whole-entry editor. Scriptblock values are parsed as data and
+        are never executed. Returns the edited entry when the user chooses Done or
+        cancels the nested menu.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        $Entry,
+        [Parameter(Mandatory)][string]$HelpDocRelativePath,
+        [Parameter(Mandatory)][string]$HelpRef
+    )
+
+    $result = $Entry
+    while ($true) {
+        $hasFetchXml = -not [string]::IsNullOrWhiteSpace([string](Get-SetupDataValue -Entry $result -Name 'fetchXml'))
+        $onDelete = Get-SetupDataValue -Entry $result -Name 'onDelete'
+        $items = [System.Collections.Generic.List[string]]::new()
+        $actions = [System.Collections.Generic.List[object]]::new()
+
+        if (-not $hasFetchXml) {
+            $items.Add("Excluded columns: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'excludeColumns'))"); $actions.Add('excludeColumns')
+            $items.Add("Filter values: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'filterValues'))"); $actions.Add('filterValues')
+            $items.Add("Exclude filter values: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'excludeFilterValues'))"); $actions.Add('excludeFilterValues')
+            $items.Add("Exclude filters use OR: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'excludeFilterOr'))"); $actions.Add('excludeFilterOr')
+            $items.Add("Active records only: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'activeOnly'))"); $actions.Add('activeOnly')
+            $items.Add("Order by: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'orderBy'))"); $actions.Add('orderBy')
+            $items.Add("Top records: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'top'))"); $actions.Add('top')
+        }
+        $items.Add("Target matching (matchOn): $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'matchOn'))"); $actions.Add('matchOn')
+        $items.Add("Lookup columns: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'lookupColumns'))"); $actions.Add('lookupColumns')
+        $items.Add("Ignore properties: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'ignoreProperties'))"); $actions.Add('ignoreProperties')
+        $items.Add("No-update columns: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'noUpdateColumns'))"); $actions.Add('noUpdateColumns')
+        $items.Add("Create/update behavior: noCreate=$(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'noCreate')), noUpdate=$(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'noUpdate')), createOnly=$(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'createOnly')), upsert=$(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'upsert'))"); $actions.Add('writeBehavior')
+        if ($onDelete -eq 'deactivate') {
+            $items.Add("Deactivation state: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'deleteState'))"); $actions.Add('deleteState')
+        }
+        $items.Add("Custom deletion scriptblock: $(if ($onDelete -is [scriptblock]) { 'configured' } else { 'not set' })"); $actions.Add('customDelete')
+        $items.Add("Export parameter overrides: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'exportParameters'))"); $actions.Add('exportParameters')
+        $items.Add("Deploy parameter overrides: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'deployParameters'))"); $actions.Add('deployParameters')
+        $items.Add("Delete parameter overrides: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'deleteParameters'))"); $actions.Add('deleteParameters')
+        $items.Add('Done'); $actions.Add('Done')
+
+        $selection = Select-FromMenu `
+            -Title 'Advanced data entry fields' `
+            -Items $items.ToArray() `
+            -ActionItems @('Done') `
+            -ActionSectionTitle '---' `
+            -PromptGuidanceLines @(
+                'Export fields apply only to column-and-filter queries; FetchXML controls its own query.'
+                'Match and lookup settings determine how existing target records are found.'
+                'Scriptblocks are trusted deployment code. Setup parses them as data and never runs them.'
+            ) `
+            -PromptGuidanceDocRelativePath $HelpDocRelativePath `
+            -PromptGuidanceRef $HelpRef
+        if ($null -eq $selection) { return $result }
+
+        $action = $actions[$selection]
+        switch ($action) {
+            'excludeColumns' {
+                $values = @(Read-SetupDataStringListField -Entry $result -Name 'excludeColumns' -Label 'Excluded columns' -Guidance @('Do not combine excluded columns with an explicit columns list.'))
+                if ($values.Count -eq 0) { $result.Remove('excludeColumns') } else { $result['excludeColumns'] = @($values) }
+            }
+            'filterValues' {
+                $field = Read-SetupDataDataValueField -Entry $result -Name 'filterValues' -Label 'Filter values' -TypeDescription 'a hashtable or array of hashtables for Get-DataverseRecord -FilterValues' -Guidance @("Example: @(@{ 'contoso_name:Like' = 'App.%' })")
+                if ($field.Changed) {
+                    if ($field.Remove) { $result.Remove('filterValues') }
+                    elseif ($field.Value -is [System.Collections.IDictionary] -or ($field.Value -is [System.Collections.IEnumerable] -and $field.Value -isnot [string])) { $result['filterValues'] = $field.Value }
+                    else { Write-Host 'Filter values must be a hashtable or an array of hashtables. The setting was not changed.' -ForegroundColor Yellow }
+                }
+            }
+            'excludeFilterValues' {
+                $field = Read-SetupDataDataValueField -Entry $result -Name 'excludeFilterValues' -Label 'Exclude filter values' -TypeDescription 'a hashtable or array of hashtables for Get-DataverseRecord -ExcludeFilterValues'
+                if ($field.Changed) {
+                    if ($field.Remove) { $result.Remove('excludeFilterValues') }
+                    elseif ($field.Value -is [System.Collections.IDictionary] -or ($field.Value -is [System.Collections.IEnumerable] -and $field.Value -isnot [string])) { $result['excludeFilterValues'] = $field.Value }
+                    else { Write-Host 'Exclude filter values must be a hashtable or an array of hashtables. The setting was not changed.' -ForegroundColor Yellow }
+                }
+            }
+            'excludeFilterOr' {
+                $boolean = Read-SetupDataBooleanField -Entry $result -Name 'excludeFilterOr' -Label 'Exclude filters use OR' -Description 'The default combines exclude filters with AND.'
+                if ($null -ne $boolean) {
+                    if ($boolean.Provided) { $result['excludeFilterOr'] = [bool]$boolean.Value } else { $result.Remove('excludeFilterOr') }
+                }
+            }
+            'activeOnly' {
+                $boolean = Read-SetupDataBooleanField -Entry $result -Name 'activeOnly' -Label 'Active records only' -Description 'The default exports active and inactive records.'
+                if ($null -ne $boolean) {
+                    if ($boolean.Provided) { $result['activeOnly'] = [bool]$boolean.Value } else { $result.Remove('activeOnly') }
+                }
+            }
+            'orderBy' {
+                $values = @(Read-SetupDataStringListField -Entry $result -Name 'orderBy' -Label 'Order by' -Guidance @('Append - to a column name to sort descending.'))
+                if ($values.Count -eq 0) { $result.Remove('orderBy') } else { $result['orderBy'] = @($values) }
+            }
+            'top' {
+                $existingTop = Get-SetupDataValue -Entry $result -Name 'top'
+                $value = Read-TextWithDefault `
+                    -Prompt "Top records (current: $(if ($null -eq $existingTop) { 'not set' } else { $existingTop }))" `
+                    -DefaultValue ([string]$existingTop) `
+                    -AllowEmpty `
+                    -PromptGuidanceLines @('Enter a positive whole number, or --remove-- to remove the limit.')
+                if ($null -ne $value) {
+                    if ([string]::IsNullOrWhiteSpace($value) -or $value.Trim() -ieq '--remove--') { $result.Remove('top') }
+                    else {
+                        $parsedTop = 0
+                        if ([int]::TryParse($value.Trim(), [ref]$parsedTop) -and $parsedTop -gt 0) { $result['top'] = $parsedTop }
+                        else { Write-Host "'$value' is not a positive whole number. The setting was not changed." -ForegroundColor Yellow }
+                    }
+                }
+            }
+            'matchOn' {
+                $field = Read-SetupDataDataValueField -Entry $result -Name 'matchOn' -Label 'Target matching columns' -TypeDescription 'a column name, an array of column names, or nested arrays of fallback match sets' -Guidance @("Example: @('contoso_name') or @(@('emailaddress1'), @('firstname', 'lastname'))")
+                if ($field.Changed) {
+                    if ($field.Remove) { $result.Remove('matchOn') }
+                    elseif ($field.Value -is [string] -or ($field.Value -is [System.Collections.IEnumerable] -and $field.Value -isnot [System.Collections.IDictionary])) { $result['matchOn'] = $field.Value }
+                    else { Write-Host 'Target matching must be a column name or an array of column names or match sets. The setting was not changed.' -ForegroundColor Yellow }
+                }
+            }
+            'lookupColumns' {
+                $field = Read-SetupDataDataValueField -Entry $result -Name 'lookupColumns' -Label 'Lookup columns' -TypeDescription 'a hashtable of target lookup columns to referred-table columns' -Guidance @("Example: @{ 'contoso_categoryid' = 'contoso_categoryid' }")
+                if ($field.Changed) {
+                    if ($field.Remove) { $result.Remove('lookupColumns') }
+                    elseif ($field.Value -is [System.Collections.IDictionary]) { $result['lookupColumns'] = $field.Value }
+                    else { Write-Host 'Lookup columns must be a hashtable. The setting was not changed.' -ForegroundColor Yellow }
+                }
+            }
+            'ignoreProperties' {
+                $values = @(Read-SetupDataStringListField -Entry $result -Name 'ignoreProperties' -Label 'Ignore properties' -Guidance @('Use it to break circular lookup assignments, then set those lookups in a later entry.'))
+                if ($values.Count -eq 0) { $result.Remove('ignoreProperties') } else { $result['ignoreProperties'] = @($values) }
+            }
+            'noUpdateColumns' {
+                $values = @(Read-SetupDataStringListField -Entry $result -Name 'noUpdateColumns' -Label 'No-update columns' -Guidance @('These columns are written on create but not on update.'))
+                if ($values.Count -eq 0) { $result.Remove('noUpdateColumns') } else { $result['noUpdateColumns'] = @($values) }
+            }
+            'writeBehavior' {
+                $behaviorItems = @(
+                    "No create: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'noCreate'))"
+                    "No update: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'noUpdate'))"
+                    "Create only: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'createOnly'))"
+                    "Alternate-key upsert: $(Format-SetupDataFieldValue -Value (Get-SetupDataValue -Entry $result -Name 'upsert'))"
+                    'Done'
+                )
+                $behaviorActions = @('noCreate', 'noUpdate', 'createOnly', 'upsert', 'Done')
+                $behaviorSelection = Select-FromMenu -Title 'Create and update behavior' -Items $behaviorItems -ActionItems @('Done') -ActionSectionTitle '---'
+                if ($null -eq $behaviorSelection -or $behaviorActions[$behaviorSelection] -eq 'Done') { continue }
+                $behaviorName = $behaviorActions[$behaviorSelection]
+                $boolean = Read-SetupDataBooleanField -Entry $result -Name $behaviorName -Label $behaviorItems[$behaviorSelection].Split(':')[0] -Description 'Leave unset to use the runtime default.'
+                if ($null -ne $boolean) {
+                    if ($boolean.Provided) { $result[$behaviorName] = [bool]$boolean.Value } else { $result.Remove($behaviorName) }
+                    if ($behaviorName -eq 'upsert' -and $boolean.Provided -and $boolean.Value) {
+                        Write-Host 'upsert requires a single alternate-key match set and cannot be combined with noCreate, noUpdate or createOnly.' -ForegroundColor Yellow
+                    }
+                }
+            }
+            'deleteState' {
+                $state = Get-SetupDataValue -Entry $result -Name 'deleteState'
+                $stateMap = [ordered]@{}
+                if ($state -is [System.Collections.IDictionary]) {
+                    foreach ($key in $state.Keys) { $stateMap[[string]$key] = $state[$key] }
+                }
+                if (-not $stateMap.Contains('statecode')) { $stateMap['statecode'] = 1 }
+                $stateCodeText = Read-TextWithDefault -Prompt 'Deactivation statecode' -DefaultValue ([string]$stateMap['statecode']) -PromptGuidanceLines @('statecode 1 is inactive. Use 2 for active state when the status requires it.')
+                if ($null -eq $stateCodeText) { continue }
+                $parsedStateCode = 0
+                if (-not [int]::TryParse($stateCodeText, [ref]$parsedStateCode)) {
+                    Write-Host "'$stateCodeText' is not a whole number. The deletion state was not changed." -ForegroundColor Yellow
+                    continue
+                }
+                $stateMap['statecode'] = $parsedStateCode
+                $statusCodeDefault = [string](Get-OptionalObjectPropertyValue -InputObject $stateMap -PropertyName 'statuscode')
+                $statusCodeText = Read-TextWithDefault -Prompt 'Deactivation statuscode (optional)' -DefaultValue $statusCodeDefault -AllowEmpty -PromptGuidanceLines @('Use the status name or numeric value accepted by the target environment. Enter --remove-- to omit it.')
+                if ($null -eq $statusCodeText) { continue }
+                if ([string]::IsNullOrWhiteSpace($statusCodeText) -or $statusCodeText.Trim() -ieq '--remove--') { $stateMap.Remove('statuscode') } else { $stateMap['statuscode'] = $statusCodeText.Trim() }
+                $result['deleteState'] = $stateMap
+            }
+            'customDelete' {
+                $existingScript = Get-SetupDataValue -Entry $result -Name 'onDelete'
+                $currentText = if ($existingScript -is [scriptblock]) { $existingScript.ToString() } else { '' }
+                $text = Read-MultilineText `
+                    -Prompt 'Custom onDelete scriptblock' `
+                    -DefaultValue $currentText `
+                    -AllowEmpty `
+                    -PromptGuidanceLines @(
+                        'Enter a scriptblock that receives ($Records, $Entry, $Context).'
+                        'Enter --remove-- on the first line to remove the custom handler and use the default delete behavior.'
+                        'A custom handler disables parallel deletion so it can use the shared context.'
+                    ) `
+                    -PromptGuidanceDocRelativePath $HelpDocRelativePath `
+                    -PromptGuidanceRef $HelpRef
+                if ($null -eq $text) { continue }
+                $trimmed = $text.Trim()
+                if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed -ieq '--remove--') {
+                    $result.Remove('onDelete')
+                    $result.Remove('deleteState')
+                    continue
+                }
+                try {
+                    $parsedScript = ConvertFrom-SetupDataPowerShellValue -Text $trimmed
+                }
+                catch {
+                    Write-Host "The scriptblock could not be read as PowerShell data: $($_.Exception.Message) The setting was not changed." -ForegroundColor Yellow
+                    continue
+                }
+                if ($parsedScript -isnot [scriptblock]) {
+                    Write-Host 'Enter one scriptblock, for example { param($Records, $Entry, $Context) ... }.' -ForegroundColor Yellow
+                    continue
+                }
+                $result['onDelete'] = $parsedScript
+                $result.Remove('deleteState')
+            }
+            { $_ -in @('exportParameters', 'deployParameters', 'deleteParameters') } {
+                $field = Read-SetupDataDataValueField -Entry $result -Name $action -Label "$($action.Substring(0,1).ToUpperInvariant())$($action.Substring(1))" -TypeDescription 'a hashtable of extra cmdlet parameters' -Guidance @('Reserved keys are supplied by the pipeline and cannot be overridden.')
+                if ($field.Changed) {
+                    if ($field.Remove) { $result.Remove($action) }
+                    elseif ($field.Value -is [System.Collections.IDictionary]) { $result[$action] = $field.Value }
+                    else { Write-Host "$action must be a hashtable of cmdlet parameters. The setting was not changed." -ForegroundColor Yellow }
+                }
+            }
+            'Done' {
+                try {
+                    Test-SetupDataEntry -Entries @($result)
+                    return $result
+                }
+                catch {
+                    Write-Host "$($_.Exception.Message) Fix the advanced fields before continuing." -ForegroundColor Yellow
+                }
+            }
+        }
+    }
+}
+
 function Get-SetupDataEntrySummaryValue {
     param($Entry)
 
@@ -1116,7 +1928,8 @@ function Read-SetupDataEntry {
     .DESCRIPTION
         Shows a summary of the current entry and a menu for each editable part:
         table, query or FetchXML, dependency name, folder, columns, natural key,
-        removal behavior, dependencies and advanced PowerShell editing. New entries
+        removal behavior, dependencies, typed advanced fields and advanced PowerShell
+        editing. New entries
         prompt for a table first. The menu returns to the summary after each field so
         the configuration stays visible. Returning null cancels.
     #>
@@ -1151,7 +1964,8 @@ function Read-SetupDataEntry {
             -Message 'Configure data entry' `
             -GuidanceLines @(
                 'Each item shows the current value. Choose a field to change it.',
-                'Use Advanced editing for FetchXML, filters, custom parameters or deletion scriptblocks.'
+                'Use Advanced query, matching and deletion fields for typed filters and deployment options.'
+                'Use Advanced editing for FetchXML or the whole entry as PowerShell text.'
             ) `
             -GuidanceDocRelativePath $HelpDocRelativePath `
             -GuidanceRef $HelpRef
@@ -1170,6 +1984,13 @@ function Read-SetupDataEntry {
         $items.Add("Natural key: $($summaryValues['Natural key'])"); $actions.Add([pscustomobject]@{ Kind = 'NaturalKey' })
         $items.Add("Removed records: $($summaryValues['Removed records'])"); $actions.Add([pscustomobject]@{ Kind = 'Removal' })
         $items.Add("Dependencies: $($summaryValues['Depends on'])"); $actions.Add([pscustomobject]@{ Kind = 'Dependencies' })
+        $advancedFieldNames = @('excludeColumns', 'filterValues', 'excludeFilterValues', 'excludeFilterOr', 'activeOnly', 'orderBy', 'top',
+            'matchOn', 'lookupColumns', 'ignoreProperties', 'noUpdateColumns', 'noCreate', 'noUpdate', 'createOnly', 'upsert',
+            'deleteState', 'exportParameters', 'deployParameters', 'deleteParameters')
+        $advancedFieldCount = @($advancedFieldNames | Where-Object { $null -ne (Get-SetupDataValue -Entry $entry -Name $_) }).Count
+        if ($entry.Contains('onDelete') -and $entry['onDelete'] -is [scriptblock]) { $advancedFieldCount++ }
+        $items.Add("Advanced query, matching and deletion fields: $(if ($advancedFieldCount -eq 0) { 'none set' } else { "$advancedFieldCount set" })")
+        $actions.Add([pscustomobject]@{ Kind = 'AdvancedFields' })
         $items.Add('Advanced editing (PowerShell text)'); $actions.Add([pscustomobject]@{ Kind = 'Advanced' })
         $items.Add('Done'); $actions.Add([pscustomobject]@{ Kind = 'Done' })
 
@@ -1287,6 +2108,9 @@ function Read-SetupDataEntry {
                     $entry['dependsOn'] = @($dependencies.Names)
                 }
             }
+            'AdvancedFields' {
+                $entry = Invoke-SetupDataAdvancedFieldEditor -Entry $entry -HelpDocRelativePath $HelpDocRelativePath -HelpRef $HelpRef
+            }
             'Advanced' {
                 try {
                     $replacement = Read-SetupDataEntryText -Entry $entry -HelpDocRelativePath $HelpDocRelativePath -HelpRef $HelpRef
@@ -1361,41 +2185,180 @@ function Show-SetupDataEntryText {
         -ContinueLabel 'Continue'
 }
 
+function Read-SetupDataJobMaxParallel {
+    <#
+    .SYNOPSIS
+        Prompts for the maximum number of concurrent configuration data jobs.
+    .DESCRIPTION
+        Accepts an integer from 1 to 8 and rejects other values without changing the
+        setting. Blank input keeps the current effective value. Returns null when the
+        user goes back. The guidance explains that concurrency applies only where
+        dependsOn separates jobs and that 1 forces sequential processing.
+    #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param(
+        [Parameter()][AllowNull()]$Settings,
+        [Parameter(Mandatory)][string]$HelpDocRelativePath,
+        [Parameter(Mandatory)][string]$HelpRef
+    )
+
+    $effectiveMaxParallel = Get-SetupDataJobEffectiveMaxParallel -Settings $Settings
+    while ($true) {
+        $value = Read-TextWithDefault `
+            -Prompt 'Maximum concurrent data jobs (1 through 8)' `
+            -DefaultValue ([string]$effectiveMaxParallel) `
+            -PromptGuidanceLines @(
+                'Concurrent jobs require dependsOn names that allow them to run independently; without dependsOn each job waits for the entry before it and the plan stays serial.'
+                'Set 1 to force sequential data job processing.'
+                'The limit applies to every configuration data job and is shared by EXPORT, BUILD and DEPLOY.'
+            ) `
+            -PromptGuidanceDocRelativePath $HelpDocRelativePath `
+            -PromptGuidanceRef $HelpRef
+        if ($null -eq $value) {
+            return $null
+        }
+
+        $parsedValue = 0
+        if (
+            [int]::TryParse($value, [ref]$parsedValue) -and
+            $parsedValue -ge $script:SetupDataJobMinMaxParallel -and
+            $parsedValue -le $script:SetupDataJobMaxMaxParallel
+        ) {
+            return $parsedValue
+        }
+        Write-Host "'$value' is not a whole number from 1 to 8. The setting was not changed." -ForegroundColor Yellow
+    }
+}
+
+function Invoke-SetupDataAdvancedSettingsEditor {
+    <#
+    .SYNOPSIS
+        Edits the scheduling settings shared by every configuration data job.
+    .DESCRIPTION
+        Edits dataJobs.maxParallel with the current value on the menu. Removing an
+        explicit override restores the shipped default. The result stays in memory;
+        the caller writes it with the rest of setup. Returns the edited settings and
+        whether they differ from the values the editor opened, or null when cancelled.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Edits the shared data job scheduling settings.')]
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter()][AllowNull()]$Settings,
+        [Parameter(Mandatory)][string]$HelpDocRelativePath,
+        [Parameter(Mandatory)][string]$HelpRef
+    )
+
+    $original = Copy-SetupDataJobSettings -Settings $Settings
+    $current = Copy-SetupDataJobSettings -Settings $Settings
+
+    while ($true) {
+        Write-Section `
+            -Message 'Configure data scheduling' `
+            -GuidanceLines @(
+                'These settings apply to every configuration data job in EXPORT, BUILD and DEPLOY.',
+                'Jobs run concurrently only where dependsOn permits; maxParallel = 1 keeps processing sequential.'
+            ) `
+            -GuidanceDocRelativePath $HelpDocRelativePath `
+            -GuidanceRef $HelpRef
+
+        $items = [System.Collections.Generic.List[string]]::new()
+        $actions = [System.Collections.Generic.List[object]]::new()
+        $items.Add("Max parallel data jobs: $(Get-SetupDataJobSettingsValueLabel -Settings $current)")
+        $actions.Add([pscustomobject]@{ Kind = 'MaxParallel' })
+        if ($null -ne (Get-OptionalObjectPropertyValue -InputObject $current -PropertyName 'MaxParallel')) {
+            $items.Add("Use the shared default ($($script:SetupDataJobDefaultMaxParallel) concurrent jobs)")
+            $actions.Add([pscustomobject]@{ Kind = 'Reset' })
+        }
+        $items.Add('Done')
+        $actions.Add([pscustomobject]@{ Kind = 'Done' })
+
+        $selection = Select-FromMenu `
+            -Title 'Data scheduling settings' `
+            -Items $items.ToArray() `
+            -ActionItems @('Done') `
+            -ActionSectionTitle '---' `
+            -PromptGuidanceLines @(
+                'maxParallel limits concurrent jobs only when dependsOn lets independent jobs overlap.'
+            ) `
+            -PromptGuidanceDocRelativePath $HelpDocRelativePath `
+            -PromptGuidanceRef $HelpRef
+        if ($null -eq $selection) {
+            return $null
+        }
+
+        switch ($actions[$selection].Kind) {
+            'MaxParallel' {
+                $value = Read-SetupDataJobMaxParallel `
+                    -Settings $current `
+                    -HelpDocRelativePath $HelpDocRelativePath `
+                    -HelpRef $HelpRef
+                if ($null -ne $value) {
+                    $current.MaxParallel = $value
+                    $current.MaxParallelRaw = $value
+                    $current.MaxParallelError = ''
+                }
+            }
+            'Reset' {
+                $current.MaxParallel = $null
+                $current.MaxParallelRaw = $null
+                $current.MaxParallelError = ''
+            }
+            'Done' {
+                return [pscustomobject]@{
+                    Settings = $current
+                    Changed  = -not (Test-SetupDataJobSettingsEqual -Original $original -Proposed $current)
+                }
+            }
+        }
+    }
+}
+
 function Invoke-SetupDataConfigurationEditor {
     <#
     .SYNOPSIS
         Edits the declarative data entries for guided setup.
     .DESCRIPTION
-        Provides add/edit/remove actions for the common options and per-entry text
+        Provides add/edit/remove actions for the common options, per-entry text
         editing for advanced properties (FetchXML, filters, custom parameters and
-        scriptblocks). The current jobs table is shown above the menu. Returns the
-        edited entries and whether anything changed; returns null when the user
-        cancels the whole editor. The caller persists the result only when Changed
-        is true.
+        scriptblocks), and the Advanced settings menu for dataJobs.maxParallel. The
+        current jobs table is shown above the menu. Returns the edited entries,
+        scheduler settings, and whether either changed; returns null when the user
+        cancels the whole editor. The caller persists entries and scheduler settings
+        only when EntriesChanged or JobSettingsChanged is true.
     .PARAMETER AvailableTables
         Environment table metadata used by the table menu. Empty falls back to a
         typed logical name so the editor still works when metadata is unavailable.
     .PARAMETER ValidateFetchXml
         Optional callback that executes a FetchXML query against the DEV environment.
         The FetchXML editor shows its error and lets the user edit again or continue.
+    .PARAMETER JobSettings
+        The dataJobs scheduler settings the editor opens. Null starts from the shared
+        defaults. The returned JobSettings reflects the edited state even when invalid
+        committed values are retained for the apply-time error.
     .PARAMETER InitialEditTarget
         A data menu subitem target. AddDataEntry starts the add flow; DataEntry opens
-        the entry with the matching Label. After that focused action the editor returns
-        its result instead of showing its own menu, so a step subitem is a one-click
-        edit from the setup map.
+        the entry with the matching Label; DataAdvancedSettings opens the data
+        scheduling editor. After that focused action the editor returns its result
+        instead of showing its own menu, so a step subitem is a one-click edit from
+        the setup map.
     #>
     [CmdletBinding()]
     param(
         [Parameter()][AllowEmptyCollection()][object[]]$Entries = @(),
         [Parameter()][AllowEmptyCollection()][object[]]$AvailableTables = @(),
         [Parameter()][scriptblock]$ValidateFetchXml,
+        [Parameter()][AllowNull()]$JobSettings,
         [Parameter(Mandatory)][string]$HelpDocRelativePath,
         [Parameter(Mandatory)][string]$HelpRef,
         [Parameter()][AllowNull()][object]$InitialEditTarget
     )
 
     $current = @($Entries | ForEach-Object { Copy-SetupDataValue -Value $_ })
-    $changed = $false
+    $currentJobSettings = Copy-SetupDataJobSettings -Settings $JobSettings
+    $entriesChanged = $false
+    $jobSettingsChanged = $false
     $pendingTarget = $InitialEditTarget
 
     while ($true) {
@@ -1405,6 +2368,9 @@ function Invoke-SetupDataConfigurationEditor {
             $targetKind = [string](Get-OptionalObjectPropertyValue -InputObject $pendingTarget -PropertyName 'Kind')
             if ($targetKind -eq 'AddDataEntry') {
                 $focusedAction = 'Add'
+            }
+            elseif ($targetKind -eq 'DataAdvancedSettings') {
+                $focusedAction = 'Advanced'
             }
             elseif ($targetKind -eq 'DataEntry') {
                 $targetLabel = [string](Get-OptionalObjectPropertyValue -InputObject $pendingTarget -PropertyName 'Label')
@@ -1423,7 +2389,8 @@ function Invoke-SetupDataConfigurationEditor {
             -Message 'Configure configuration data' `
             -GuidanceLines @(
                 'Configuration records are exported to JSON folders and deployed with your solutions.',
-                'Use the per-entry text actions for FetchXML, filters, custom parameters or deletion scriptblocks.'
+                'Use the per-entry text actions for FetchXML, filters, custom parameters or deletion scriptblocks.',
+                'Advanced settings control dataJobs.maxParallel, the concurrency limit shared by every job.'
             ) `
             -GuidanceDocRelativePath $HelpDocRelativePath `
             -GuidanceRef $HelpRef
@@ -1440,6 +2407,8 @@ function Invoke-SetupDataConfigurationEditor {
             $items.Add('Show the data entry as text'); $actions.Add([pscustomobject]@{ Kind = 'ShowEntry' })
             $items.Add('Advanced editing (PowerShell text)'); $actions.Add([pscustomobject]@{ Kind = 'EditEntry' })
         }
+        $items.Add("Advanced settings - $(Get-SetupDataJobSettingsSummary -Settings $currentJobSettings)")
+        $actions.Add([pscustomobject]@{ Kind = 'Advanced' })
         $items.Add('Done'); $actions.Add([pscustomobject]@{ Kind = 'Done' })
 
         $selection = $null
@@ -1474,7 +2443,7 @@ function Invoke-SetupDataConfigurationEditor {
                     try {
                         Test-SetupDataEntry -Entries $candidate
                         $current = $candidate
-                        $changed = $true
+                        $entriesChanged = $true
                     }
                     catch {
                         Write-Host "The data entry was not added: $($_.Exception.Message)" -ForegroundColor Red
@@ -1505,7 +2474,7 @@ function Invoke-SetupDataConfigurationEditor {
                     try {
                         Test-SetupDataEntry -Entries $candidate
                         $current = $candidate
-                        $changed = $true
+                        $entriesChanged = $true
                     }
                     catch {
                         Write-Host "The data entry was not updated: $($_.Exception.Message)" -ForegroundColor Red
@@ -1521,7 +2490,7 @@ function Invoke-SetupDataConfigurationEditor {
                 if ($null -eq $entryIndex) { continue }
                 if (Read-YesNo -Prompt "Remove data entry '$(Get-SetupDataEntryLabel -Entry $current[$entryIndex])'?" -DefaultNo) {
                     $current = @($current | Where-Object { $_ -ne $current[$entryIndex] })
-                    $changed = $true
+                    $entriesChanged = $true
                 }
             }
             'Move' {
@@ -1573,7 +2542,7 @@ function Invoke-SetupDataConfigurationEditor {
                 }
                 $remaining.Insert($insertIndex, $entryToMove)
                 $current = @($remaining)
-                $changed = $true
+                $entriesChanged = $true
             }
             'ShowEntry' {
                 $entryIndex = Select-SetupDataEntryIndex `
@@ -1608,7 +2577,7 @@ function Invoke-SetupDataConfigurationEditor {
                     try {
                         Test-SetupDataEntry -Entries $candidate
                         $current = $candidate
-                        $changed = $true
+                        $entriesChanged = $true
                         break
                     }
                     catch {
@@ -1616,10 +2585,26 @@ function Invoke-SetupDataConfigurationEditor {
                     }
                 }
             }
+            'Advanced' {
+                $advancedResult = Invoke-SetupDataAdvancedSettingsEditor `
+                    -Settings $currentJobSettings `
+                    -HelpDocRelativePath $HelpDocRelativePath `
+                    -HelpRef $HelpRef
+                if ($null -ne $advancedResult) {
+                    $currentJobSettings = $advancedResult.Settings
+                    $jobSettingsChanged = $jobSettingsChanged -or [bool]$advancedResult.Changed
+                }
+            }
             'Done' {
                 try {
                     Test-SetupDataEntry -Entries @($current)
-                    return [pscustomobject]@{ Entries = @($current); Changed = $changed }
+                    return [pscustomobject]@{
+                        Entries            = @($current)
+                        JobSettings        = $currentJobSettings
+                        EntriesChanged     = $entriesChanged
+                        JobSettingsChanged = $jobSettingsChanged
+                        Changed            = ($entriesChanged -or $jobSettingsChanged)
+                    }
                 }
                 catch {
                     Write-Host "Fix the data configuration before continuing: $($_.Exception.Message)" -ForegroundColor Red
@@ -1628,7 +2613,13 @@ function Invoke-SetupDataConfigurationEditor {
         }
 
         if (-not [string]::IsNullOrWhiteSpace($focusedAction)) {
-            return [pscustomobject]@{ Entries = @($current); Changed = $changed }
+            return [pscustomobject]@{
+                Entries            = @($current)
+                JobSettings        = $currentJobSettings
+                EntriesChanged     = $entriesChanged
+                JobSettingsChanged = $jobSettingsChanged
+                Changed            = ($entriesChanged -or $jobSettingsChanged)
+            }
         }
     }
 }

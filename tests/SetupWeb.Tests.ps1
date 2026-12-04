@@ -58,6 +58,14 @@ Describe 'Embedded browser setup assets' {
         $css | Should -Not -Match '\.wizard-progress'
         $js | Should -Not -Match 'wizard-progress'
         $js | Should -Match 'renderPromptContext'
+        $js | Should -Match 'renderBrowse'
+        $js | Should -Match 'data-browse-enter'
+        $js | Should -Match 'data-browse-select'
+        $js | Should -Match 'data-browse-use'
+        $html | Should -Match 'icon-folder'
+        $html | Should -Match 'icon-file'
+        $css | Should -Match '\.browse-grid'
+        $css | Should -Match '\.browse-tile'
         $js | Should -Match "if \(prompt\.kind === 'review'\) \{"
         $css | Should -Match '\.context-card \.blocks'
         $css | Should -Match 'data-theme="dark"'
@@ -285,12 +293,56 @@ Describe 'Browser prompt readers' {
         $script:publishedPrompts.Count | Should -Be 0
     }
 
+    It 'shows per-item help under the browser menu choices' {
+        [Alm4DataverseSetupWebTestActions]::Queue.Enqueue([pscustomobject]@{ action = 'choose'; value = 0 })
+        Read-SetupWebMenu -Title 'Choose' -Items @('One', 'Two') -ItemHelp @{ One = 'First option.' } | Should -Be 0
+        $script:publishedPrompts[0].items[0].hint | Should -Be 'First option.'
+        $script:publishedPrompts[0].items[1].hint | Should -Be ''
+    }
+
+    It 'projects step help into the browser step view' {
+        $step = [pscustomobject]@{ Name = 'Configure'; Help = 'Does a thing.'; Action = {} }
+        $view = Get-SetupWebWizardStepView -Step $step -Index 0 -Complete $false -Locked $false -FurthestStepIndex 0 -RequireSequentialSteps $false -CurrentStepIndex 0
+        $view.help | Should -Be 'Does a thing.'
+    }
+
     It 'returns the selected menu index and records the choice' {
         [Alm4DataverseSetupWebTestActions]::Queue.Enqueue([pscustomobject]@{ action = 'choose'; value = 1 })
         Read-SetupWebMenu -Title 'Choose' -Items @('One', 'Two', 'Three') -PromptGuidanceLines @('Pick one.') | Should -Be 1
         $script:publishedPrompts[0].kind | Should -Be 'menu'
         $script:publishedPrompts[0].items.Count | Should -Be 3
         $script:publishedPrompts[0].guidance | Should -Contain 'Pick one.'
+    }
+
+    It 'browses folders visually and returns the selected folder' {
+        $root = Join-Path $TestDrive 'browse-repo'
+        $portal = Join-Path $root 'code-apps/portal'
+        New-Item -ItemType Directory -Path $portal -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $portal 'power.config.json') -Value '{}'
+
+        [Alm4DataverseSetupWebTestActions]::Queue.Enqueue([pscustomobject]@{ action = 'enter'; value = 'code-apps/portal' })
+        [Alm4DataverseSetupWebTestActions]::Queue.Enqueue([pscustomobject]@{ action = 'use-current' })
+
+        Read-SetupWebRepositoryPath -RepositoryRoot $root -InitialRelativePath 'code-apps' -Title 'Browse project' -RepositoryBranch '' |
+            Should -Be 'code-apps/portal'
+
+        $script:publishedPrompts[0].kind | Should -Be 'browse'
+        $script:publishedPrompts[0].path | Should -Be 'code-apps'
+        $script:publishedPrompts[0].entries[0].name | Should -Be 'portal'
+        $script:publishedPrompts[0].entries[0].markers | Should -Contain 'Code App'
+        $script:publishedPrompts[1].path | Should -Be 'code-apps/portal'
+        $script:publishedPrompts[1].breadcrumbs[-1].label | Should -Be 'portal'
+    }
+
+    It 'reports a typed path error and stays in the browser' {
+        $root = Join-Path $TestDrive 'browse-error-repo'
+        New-Item -ItemType Directory -Path $root -Force | Out-Null
+        [Alm4DataverseSetupWebTestActions]::Queue.Enqueue([pscustomobject]@{ action = 'manual'; value = '../outside' })
+        [Alm4DataverseSetupWebTestActions]::Queue.Enqueue([pscustomobject]@{ action = 'use-current' })
+
+        Read-SetupWebRepositoryPath -RepositoryRoot $root -Title 'Browse' -RepositoryBranch '' | Should -Be ''
+        $script:publishedPrompts.Count | Should -Be 2
+        $script:publishedPrompts[1].error | Should -Match 'inside'
     }
 
     It 'carries the current branch configuration summary into the edit menu prompt' {
@@ -790,6 +842,26 @@ Describe 'Browser setup wizard' {
         $view.steps[2].statusLabel | Should -Be 'Not started'
     }
 
+    It 'never shows an optional step as next or complete' {
+        $steps = @(
+            [pscustomobject]@{ Name = 'Optional done'; IsOptional = $true; Summary = 'Set'; Action = {} }
+            [pscustomobject]@{ Name = 'Optional current'; IsOptional = $true; Action = {} }
+        )
+        $view = Get-SetupWebWizardView `
+            -Title 'Optional' `
+            -Steps $steps `
+            -CompletedSteps ([bool[]]@($true, $false)) `
+            -LockedSteps ([bool[]]@($false, $false)) `
+            -FurthestStepIndex 1 `
+            -CurrentStepIndex 1 `
+            -RequireSequentialSteps $false `
+            -Actions @()
+        $view.steps[0].statusLabel | Should -Be ''
+        $view.steps[0].complete | Should -BeFalse
+        $view.steps[1].statusLabel | Should -Be ''
+        $view.steps[1].active | Should -BeFalse
+    }
+
     It 'keeps sub-item depth for grouped browser rendering' {
         $steps = @(
             [pscustomobject]@{
@@ -911,6 +983,24 @@ Describe 'Browser change review and display helpers' {
         $blocks[1].rows[1][4] | Should -Be 'Previous entries'
     }
 
+    It 'projects deployment assets and hook stages into the editor table' {
+        Show-SetupDeploymentAssetAndHookTable -Configuration ([pscustomobject]@{ Assets = @(); Hooks = [ordered]@{} })
+        Show-SetupDeploymentAssetAndHookTable -Configuration ([pscustomobject]@{
+                Assets = @('scripts')
+                Hooks  = [ordered]@{ postDeploy = @('scripts/post.ps1'); notAStage = @('scripts/pre.ps1') }
+            })
+
+        $blocks = @(Get-SetupWebContentQueue)
+        $blocks.Count | Should -Be 2
+        $blocks[0].rows.Count | Should -Be 0
+        $blocks[1].heading | Should -Be 'Deployment assets and hooks'
+        $blocks[1].rows[0][0] | Should -Be 'Assets'
+        $blocks[1].rows[0][1] | Should -Be 'scripts'
+        $blocks[1].rows[1][0] | Should -Be 'Hook: postDeploy'
+        $blocks[1].rows[1][2] | Should -Be 'Ready'
+        $blocks[1].rows[2][2] | Should -Be 'Unsupported'
+    }
+
     It 'projects branch and environment tables without secrets' {
         Show-SetupWebBranchEnvironmentMappingTable -BranchMappings @()
         $mapping = [pscustomobject]@{
@@ -934,9 +1024,21 @@ Describe 'Browser change review and display helpers' {
         )
         $blocks = @(Get-SetupWebContentQueue)
         $blocks.Count | Should -Be 4
+        $blocks[1].rows[0][1] | Should -Be 'DEV'
         $blocks[1].rows[0][2] | Should -Be 'TEST, Production'
         $blocks[1].rows[0][3] | Should -Match 'v1.0.0'
         $blocks[3].rows[0][0] | Should -Be 'DEV'
+        $blocks[3].Contains('note') | Should -BeFalse
+    }
+
+    It 'adds a note to the browser environment plan when identities are shared' {
+        $shared = [pscustomobject]@{ ApplicationId = 'app'; TenantId = 't'; AuthType = 'WIF'; Name = 'app' }
+        Show-SetupWebEnvironmentConfigurationTable -EnvironmentConfigurations @(
+            [pscustomobject]@{ ShortName = 'TEST'; FriendlyName = 'Test'; Url = 'https://test.example.com'; Credentials = $shared; ServiceAccountUPN = 'a@example.com' },
+            [pscustomobject]@{ ShortName = 'PROD'; FriendlyName = 'Prod'; Url = 'https://prod.example.com'; Credentials = $shared; ServiceAccountUPN = 'a@example.com' }
+        )
+        $block = @(Get-SetupWebContentQueue)[-1]
+        $block.note | Should -Match 'Warning:'
     }
 
     It 'renders a changed and an unchanged file diff' {

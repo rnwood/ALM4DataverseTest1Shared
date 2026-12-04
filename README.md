@@ -21,15 +21,22 @@ flowchart LR
     Source -->|IMPORT unmanaged| Dev
 ```
 
+ALM4Dataverse uses one `alm-config.psd1` file to describe how your application should
+be built and deployed. Guided setup provides visual editors for this file, or you can
+edit it manually. Setup generates your pipelines or workflows from the config. For
+later config edits, run the repository's `APPLY-CONFIG` pipeline or workflow to
+regenerate them.
+
 | Operation | Purpose | Result |
 | --- | --- | --- |
+| [APPLY-CONFIG](docs/config/pipelines.md#apply-config) | Apply committed `alm-config.psd1` changes | Regenerate the application's pipeline or workflow files from its configuration. |
 | [EXPORT](docs/usage/exporting-changes.md) | Capture development changes | Unpacked solution source, version updates, optional data, and a pushed commit. |
 | [BUILD](docs/usage/building-releases.md) | Package a selected source commit | Managed/unmanaged packages, configured assets, deployment scripts, and a dependency lock; optional checker and deployment validation. |
 | [DEPLOY](docs/usage/deploying.md) | Promote an existing successful build | Target settings applied during import, process ownership/activation, hooks, and deployment history. No rebuild. |
 | [IMPORT](docs/usage/importing-changes.md) | Synchronize a development environment | A build from source deployed unmanaged, including normal build/deployment hooks. |
 
 Each application gets its own repository holding solution source, configuration, data
-and small caller files; the shared automation stays here or in your fork. See the
+and small workflow or pipeline files; the shared automation stays here or in your fork. See the
 [application repository layout](docs/concepts/application-repository.md) and the
 [glossary](docs/concepts/glossary.md).
 
@@ -42,7 +49,13 @@ only for the choices it needs; pass `-Console` when you prefer the console menu.
 - [Quickstart: GitHub Actions](docs/getting-started/quickstart-github.md)
 - [Quickstart: Azure DevOps](docs/getting-started/quickstart-azdo.md)
 
-![Interactive walkthrough of the ALM4Dataverse browser setup: sign-in, project and repository selection, shared repository update strategy, branch environments, authentication, manual app-creation instructions, existing-app validation, preview, apply, and GitHub support](docs/setup/screenshots/setup-walkthrough.gif)
+Preview setup's proposed file changes before applying them. The menu shows where to
+configure the application, and the review screen lets you inspect the generated changes.
+
+<p align="center">
+  <img src="docs/setup/screenshots/github-menu-existing-repository.png" alt="GitHub Actions setup menu with configuration sections and Preview changes and Apply changes buttons" width="49%">
+  <img src="docs/setup/screenshots/github-setup-change-review.png" alt="Setup change review listing modified, deleted, and added workflow files before applying" width="49%">
+</p>
 
 Not sure which platform? Read
 [Should I use Azure DevOps or GitHub?](docs/faqs.md#should-i-use-azure-devops-or-github)
@@ -56,10 +69,17 @@ Not sure which platform? Read
 
 - Zero, one, or multiple solutions per application, ordered by dependency; managed deployment by default with per-solution unmanaged options.
 - Version-aware solution installation, updates, and upgrades, plus connection references, Dataverse environment values, and process ownership/activation.
-- Declarative configuration-data export and deployment with optional FetchXML queries, plus PowerShell hooks for custom data moves, schema migrations, organization settings, and other build/export/deployment tasks.
+- Configuration-data export and deployment with optional FetchXML queries, plus PowerShell hooks for custom data moves, schema migrations, organization settings, and other build/export/deployment tasks.
 - Pinned module/PAC dependencies, cache-aware installation, and a per-build dependency lock.
 - Optional PAC Solution Checker and deployment validation, including a retained release or last-deployed environment baseline.
 - Branch-specific development and deployment workflows, with platform-specific approval, permission, and concurrency controls.
+
+## How It Compares
+
+![Comparison of ALM4Dataverse, Power Platform Pipelines and hand-crafted Azure DevOps or GitHub pipelines across common Dataverse ALM capabilities, each marked as standard, by extension, or not present](docs/alm4dataverse-vs-power-platform-pipelines.drawio.png)
+
+For when each approach fits, see
+[Why should I use this instead of Power Platform Pipelines?](docs/faqs.md#why-should-i-use-this-instead-of-power-platform-pipelines).
 
 ## Documentation
 
@@ -69,6 +89,11 @@ Not sure which platform? Read
 | --- | --- |
 | GitHub Actions | [Quickstart](docs/getting-started/quickstart-github.md), [automated setup](docs/setup/automated-setup.md), [manual setup](docs/setup/github-manual-setup.md), [environment checklist](docs/setup/github-variables.md) |
 | Azure DevOps | [Quickstart](docs/getting-started/quickstart-azdo.md), [requirements](docs/setup/azdo-organisation-requirements.md), [automated setup](docs/setup/automated-setup.md), [manual setup](docs/setup/azdo-manual-setup.md) |
+
+For optional wizard settings, see the focused [Advanced settings](docs/setup/advanced-settings.md),
+[infrastructure modules](docs/setup/infrastructure-modules.md), and
+[Apply Config](docs/setup/apply-committed-config.md) guides. For terminal-based setup,
+see [console setup](docs/setup/console-setup.md).
 
 ### Use It Day To Day
 
@@ -85,6 +110,7 @@ Not sure which platform? Read
 - [Writing hooks](docs/usage/writing-hooks.md): run your own PowerShell during export, build and deployment.
 - [Advanced data import and export with hooks](docs/config/example-hooks/data-import-export.md): hook-based configuration-data moves when the declarative setting is not enough.
 - [Adding solutions, plug-ins, web resources, and Code Apps](docs/usage/adding-dataverse-components.md): build components from source into solutions.
+- [Adding Azure resources](docs/usage/adding-azure-resources.md): develop and deploy Bicep or Terraform alongside your application.
 - [Updating and customizing](docs/usage/updating.md): shared-code upgrades, forks, re-running setup, and credential rotation.
 - [Upgrade notes](docs/usage/upgrade-notes.md): breaking changes that need action when you move to a newer shared ref.
 

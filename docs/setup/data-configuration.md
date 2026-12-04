@@ -1,8 +1,8 @@
 # Configure Data In Guided Setup
 
 Both provider choices in [automated setup](automated-setup.md) include the same optional
-**Configure data** step. Use it to build the
-declarative `data` value in `alm-config.psd1` without hand-editing PowerShell until you
+**Configure data** step. Use it to set up
+`data` in `alm-config.psd1` without hand-editing PowerShell until you
 need an advanced option.
 
 The step appears after **Configure solutions**. It reads the committed `data` value when
@@ -14,7 +14,7 @@ the add flow directly from that map.
 For the task guide and the complete property rules, see
 [Version configuration data](../usage/versioning-configuration-data.md) and
 [configuration data](../config/alm-config.md#configuration-data). For data moves that the
-declarative setting cannot express, see
+`data` setting cannot express, see
 [Advanced data import and export with hooks](../config/example-hooks/data-import-export.md).
 
 ## Review The Current Jobs
@@ -28,6 +28,24 @@ BUILD and DEPLOY use.
 Choose **Add a data entry**, **Edit a data entry**, **Remove a data entry**, or
 **Move a data entry** to change the plan. The list is updated after every action. Moving
 asks whether the entry goes above or below another entry, or to the top or bottom.
+
+## Configure Data Scheduling
+
+Select **Advanced settings** to edit `dataJobs.maxParallel`, the limit shared by every
+configuration data job. The menu shows whether the limit is the shipped default or an
+explicit override, and the data step summary and preview report the same value.
+
+![Data scheduling settings](./screenshots/data-advanced-settings.png)
+
+Parallelism applies only where `dependsOn` allows independent jobs to overlap. Entries
+without `dependsOn` wait for every entry listed before them, so the plan stays serial
+regardless of the limit. Set `1` to force sequential processing; valid values are `1`
+through `8`. Choosing **Use the shared default** removes the override so the shipped
+default of `2` applies again.
+
+An unsupported hand-edited value is shown as invalid and blocks preview and apply until
+it is corrected. Setup writes the value only when it differs from the committed
+configuration and preserves other `dataJobs` keys and unrelated settings.
 
 ## Choose A Table
 
@@ -65,12 +83,8 @@ The removal choice applies when a previously exported record is no longer return
 source query. Delete removes the target record, deactivate applies the entry's state and
 status values, and keep writes the deletion marker without processing it.
 
-![Choosing how removed records are handled](./screenshots/data-entry-deletion.png)
-
 The table field keeps the current table at the top of the environment list. Other fields
 pre-fill the current value, so changing one option does not require re-entering the rest.
-
-![Editing a data entry with pre-filled values](./screenshots/data-entry-edit.png)
 
 Omit `dependsOn` to keep the default serial chain. Choose `none` only when the job is
 independent and may run in parallel; see
@@ -90,17 +104,31 @@ setup shows the Dataverse error and lets you choose **Edit FetchXML again** or
 **Continue with this FetchXML**. Continuing keeps the query for EXPORT or DEPLOY, where it
 will fail again unless the environment changes.
 
-![FetchXML validation failure with the Dataverse error](./screenshots/data-entry-fetchxml-error.png)
+## Advanced Fields
+
+Choose **Advanced query, matching and deletion fields** for typed editors that cover the
+remaining documented entry properties:
+
+- export filters (`excludeColumns`, `filterValues`, `excludeFilterValues`,
+  `excludeFilterOr`, `activeOnly`), ordering and `top`;
+- target matching (`matchOn`, including fallback match sets), `lookupColumns`,
+  `ignoreProperties` and `noUpdateColumns`;
+- write behavior (`noCreate`, `noUpdate`, `createOnly`, `upsert`);
+- deactivation `deleteState` and a custom `onDelete` scriptblock;
+- `exportParameters`, `deployParameters` and `deleteParameters` overrides.
+
+Export rows are hidden when the entry uses FetchXML because FetchXML owns its query.
+Every row shows the current value; enter `--remove--` to remove an override. Scriptblocks and nested
+maps are entered as PowerShell data text, parsed without execution, and validated by the
+same entry checks used before apply.
 
 ## Advanced Editing
 
-Basic fields do not cover filters, extra cmdlet parameters, or custom deletion handlers.
+The advanced-field editors do not cover the whole entry as a single expression.
 Choose **Show the data entry as text** to inspect one entry, or **Advanced editing
 (PowerShell text)** to change it. The prompt is labelled **Advanced editing** and links to
 the guidance doc. The value is one PowerShell hashtable expression and must use literal
 values and scriptblocks, just like `alm-config.psd1`.
-
-![Advanced editing for one data entry](./screenshots/data-entry-text.png)
 
 Advanced editing is intentionally per entry; there is no whole-`data` replacement step.
 FetchXML supplied through advanced editing is also executed and validated before the

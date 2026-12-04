@@ -589,6 +589,24 @@ Describe 'PAC authentication' {
         Should -Invoke Invoke-TestPac -Times 0 -Exactly -ParameterFilter { $args -contains '--managedIdentity' }
     }
 
+    It 'uses Azure DevOps federation on an agent without a federated-token file' {
+        $env:TF_BUILD = 'True'
+        $env:AZURE_CLIENT_ID = '00000000-0000-0000-0000-000000000001'
+        $env:AZURE_TENANT_ID = '00000000-0000-0000-0000-000000000002'
+
+        Initialize-PacAuthentication -Quiet
+
+        Should -Invoke Invoke-TestPac -Times 1 -Exactly -ParameterFilter {
+            $Operation -eq 'create' -and
+            $args -contains '--azureDevOpsFederated' -and
+            $args -contains '--applicationId' -and
+            $args -contains '00000000-0000-0000-0000-000000000001' -and
+            $args -contains '--tenant' -and
+            $args -contains '00000000-0000-0000-0000-000000000002'
+        }
+        Should -Invoke Invoke-TestPac -Times 0 -Exactly -ParameterFilter { $args -contains '--managedIdentity' }
+    }
+
     It 'uses explicit service principal credentials when a client secret is configured' {
         $env:AZURE_CLIENT_ID = '00000000-0000-0000-0000-000000000001'
         $env:AZURE_TENANT_ID = '00000000-0000-0000-0000-000000000002'

@@ -1,7 +1,17 @@
 BeforeAll {
     $repoRoot = Split-Path $PSScriptRoot -Parent
     . (Join-Path $repoRoot 'setup/setup-common.ps1')
+    . (Join-Path $repoRoot 'setup/common/runner-configuration.ps1')
     . (Join-Path $repoRoot 'tests/helpers/SetupTestHelpers.ps1')
+    $runnerTokens = $null
+    $runnerParseErrors = $null
+    $runnerAst = [System.Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $repoRoot 'setup/common/runner-configuration.ps1'),
+        [ref]$runnerTokens,
+        [ref]$runnerParseErrors)
+    foreach ($definition in $runnerAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
+        Set-Item -Path "Function:$($definition.Name)" -Value $definition.Body.GetScriptBlock()
+    }
     # Standalone runs need only these no-op console members; reuse a richer fixture type
     # when SetupCommon has already loaded it because CLR types cannot be replaced in-process.
     if (-not ('Spectre.Console.AnsiConsole' -as [type])) {
@@ -21,6 +31,15 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
     @{ Provider = 'Azure DevOps'; Source = 'setup-azdo.ps1'; Wizard = 'Invoke-AzDoBranchAwareSetup' }
 ) {
     BeforeAll {
+        $runnerTokens = $null
+        $runnerParseErrors = $null
+        $runnerAst = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $repoRoot 'setup/common/runner-configuration.ps1'),
+            [ref]$runnerTokens,
+            [ref]$runnerParseErrors)
+        foreach ($definition in $runnerAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
+            Set-Item -Path "Function:$($definition.Name)" -Value $definition.Body.GetScriptBlock()
+        }
         $ast = Get-SetupProviderAst -RepositoryRoot $repoRoot -EntryPoint $Source
         # Exercise orchestration functions without running installer startup and authentication.
         foreach ($definition in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
@@ -59,13 +78,26 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
             BuildValidationEnabled = $false
             BuildValidationEnvironmentName = ''
             ExistingBuildValidationEnvironment = $null
+            RepositoryHasCommittedHead = $true
         }
         $script:validationEnabled = $false
         Mock Write-Section {}
+        # Branch protection lookups would call the provider; the orchestration tests do not need them.
+        if (Get-Command -Name Test-GitHubBranchRequiresPullRequest -ErrorAction SilentlyContinue) { Mock Test-GitHubBranchRequiresPullRequest { $null } }
+        if (Get-Command -Name Test-AzDoBranchRequiresPullRequest -ErrorAction SilentlyContinue) { Mock Test-AzDoBranchRequiresPullRequest { $null } }
         Mock Write-SetupGuidance {}
-        Mock Show-KeyValueSummaryTable {}
-        Mock Show-BranchEnvironmentMappingTable {}
+        Mock Show-KeyValueSummaryTable {
+            if ($Heading -eq "Branch 'main'") {
+                $script:previewBranchSummary = $Values
+            }
+        }
+        Mock Show-BranchEnvironmentMappingTable {
+            $script:previewBranchMappings = @($BranchMappings)
+        }
         Mock Show-EnvironmentConfigurationTable {}
+        Mock Show-SetupSolutionCheckerSettings {}
+        Mock Show-SetupRuntimeDependencyTable {}
+        Mock Show-SetupBuildExportTuningTable {}
         Mock Confirm-SetupReviewAction {}
         # The setup menu executes every step action; keep the checker editor from
         # waiting for terminal input while still exercising its wizard state updates.
@@ -73,6 +105,9 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         Mock Show-SetupChangeReview {
             $script:reviewResourceChanges = @($ResourceChanges)
             $script:reviewResourceChangeNote = $ResourceChangeNote
+            if ($SummaryAction) {
+                & $SummaryAction
+            }
         }
         Mock Invoke-WithErrorHandling { & $ScriptBlock }
         Mock Invoke-WithSpectreStatus { & $ScriptBlock }
@@ -86,8 +121,26 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
             if (-not $ReturnToCaller) {
                 $script:setupWizardSteps = @($Steps | ForEach-Object { $_.Name })
                 $script:setupWizardPreviewAction = $PreviewAction
+                $script:setupWizardStepByName = @{}
+                $script:setupWizardStepSubItems = @{}
+                $script:setupWizardStepSummary = @{}
+                foreach ($setupStep in $Steps) {
+                    $script:setupWizardStepByName[[string]$setupStep.Name] = $setupStep
+                    $stepProperties = @($setupStep.PSObject.Properties.Name)
+                    if ($stepProperties -contains 'SubItems') {
+                        $script:setupWizardStepSubItems[[string]$setupStep.Name] = @(& $setupStep.SubItems)
+                    }
+                    if ($stepProperties -contains 'Summary') {
+                        $summaryValue = $setupStep.Summary
+                        if ($summaryValue -is [scriptblock]) { $summaryValue = & $summaryValue }
+                        $script:setupWizardStepSummary[[string]$setupStep.Name] = [string]$summaryValue
+                    }
+                }
             }
             foreach ($step in $Steps) {
+                if ($step.Name -eq 'Configure job runners') {
+                    continue
+                }
                 try {
                     & $step.Action | Out-Null
                 }
@@ -135,12 +188,74 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         Mock Read-TextWithDefault { $DefaultValue }
         Mock Select-FromMenu { 0 }
         Mock Invoke-SetupConfigurationSettingsEditor { $InitialSettings }
+        # Advanced dependency and tuning steps bind their editors before creating
+        # closures. Return the current values so the setup menu never waits for
+        # terminal input.
+        $script:runtimeDependencyEdit = $false
+        $script:buildExportTuningEdit = $false
+        Set-Variable -Name SetupCommandBindingOverrides -Scope Global -Value @{
+            'Invoke-SetupModuleEditor' = {
+                [CmdletBinding()]
+                param($Configuration, $RepositoryRoot, $RepositoryBranch, $InitialEditTarget, $HelpDocRelativePath, $HelpRef)
+                $null = @($Configuration, $RepositoryRoot, $RepositoryBranch, $InitialEditTarget, $HelpDocRelativePath, $HelpRef)
+                $false
+            }
+            'Invoke-SetupRuntimeDependencyEditor' = {
+                [CmdletBinding()]
+                param($Item, $Configuration, $Defaults, $HelpDocRelativePath, $HelpRef)
+                $null = @($Item, $Defaults, $HelpDocRelativePath, $HelpRef)
+                if ($script:runtimeDependencyEdit) {
+                    $Configuration.NodeVersion = '22'
+                }
+                $Configuration
+            }
+            'Invoke-SetupBuildExportTuningEditor' = {
+                [CmdletBinding()]
+                param($Settings, $Scope, $HelpDocRelativePath, $HelpRef)
+                $null = @($Scope, $HelpDocRelativePath, $HelpRef)
+                $edited = [ordered]@{}
+                foreach ($key in $Settings.Keys) {
+                    $edited[$key] = $Settings[$key]
+                }
+                if ($script:buildExportTuningEdit) {
+                    $edited['export.maxParallel'] = 6
+                    $edited['build.versionCollisionGuard'] = $false
+                }
+                return $edited
+            }
+        }
         Mock Get-SetupDataverseTableList { @([pscustomobject]@{ LogicalName = 'contact'; DisplayName = 'Contact' }) }
         Mock Invoke-SetupDataConfigurationEditor {
-            param($AvailableTables)
+            param($AvailableTables, $JobSettings)
             $script:dataAvailableTables = @($AvailableTables)
             $entries = if ($script:dataEditorChanged) { @(@{ tableName = 'contact' }) } else { @() }
-            [pscustomobject]@{ Entries = @($entries); Changed = [bool]$script:dataEditorChanged }
+            $editedJobSettings = if ($script:dataJobSettingsChanged) {
+                Get-SetupDataJobSettings -Config @{ dataJobs = @{ maxParallel = 5 } }
+            }
+            else {
+                $JobSettings
+            }
+            [pscustomobject]@{
+                Entries            = @($entries)
+                JobSettings        = $editedJobSettings
+                EntriesChanged     = [bool]$script:dataEditorChanged
+                JobSettingsChanged = [bool]$script:dataJobSettingsChanged
+                Changed            = ([bool]$script:dataEditorChanged -or [bool]$script:dataJobSettingsChanged)
+            }
+        }
+        Mock Invoke-SetupDeploymentAssetAndHookEditor {
+            param($Configuration, $DataPath, $InitialEditTarget)
+            $script:assetHookEditorCalls++
+            $script:assetHookEditorDataPath = @($DataPath)
+            $script:assetHookEditorTarget = $InitialEditTarget
+            if ($script:assetsAndHooksEditorChanged) {
+                $editedConfiguration = [pscustomobject]@{
+                    Assets = @('scripts')
+                    Hooks  = [ordered]@{ postDeploy = @('scripts/post.ps1') }
+                }
+                return [pscustomobject]@{ Configuration = $editedConfiguration; Changed = $true; Issues = @() }
+            }
+            return [pscustomobject]@{ Configuration = $Configuration; Changed = $false; Issues = @() }
         }
         Mock Select-BuildValidationBaselineEnvironment { '@TEST' }
         Mock Select-DataverseEnvironment { [pscustomobject]@{ FriendlyName = 'Validation'; Endpoints = @{ WebApplication = 'https://build.example.com/' } } }
@@ -188,13 +303,32 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         Mock Get-BranchTargetedRepoChangePublishPlan { [pscustomobject]@{ Mode = 'Direct'; BranchName = $TargetBranch; TargetBranch = $TargetBranch } }
         Mock Get-DataverseSolutionsSelection { [pscustomobject]@{ Solutions = @([pscustomobject]@{ name = 'Example' }) } }
         $workingRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Path $workingRoot | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $workingRoot 'scripts') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $workingRoot 'scripts/post.ps1') -Value 'param($Context)'
         $script:setupWizardSteps = @()
+        $script:setupWizardStepByName = @{}
+        $script:setupWizardStepSubItems = @{}
+        $script:setupWizardStepSummary = @{}
         $script:allSetupWizardSteps = $null
         $script:dataEditorChanged = $false
+        $script:dataJobSettingsChanged = $false
+        $script:assetsAndHooksEditorChanged = $false
+        $script:assetHookEditorCalls = 0
+        $script:assetHookEditorDataPath = @()
+        $script:assetHookEditorTarget = $null
+        $script:previewAssetsAndHooks = '<not called>'
+        $script:publishedAssetsAndHooks = '<not called>'
+        $script:previewRuntimeDependencies = '<not called>'
+        $script:previewRuntimeDependencyDefaults = '<not called>'
+        $script:publishedRuntimeDependencies = '<not called>'
+        $script:publishedRuntimeDependencyDefaults = '<not called>'
+        $script:previewBuildExportTuning = '<not called>'
+        $script:publishedBuildExportTuning = '<not called>'
         $script:dataAvailableTables = @()
         $script:previewData = '<not called>'
         $script:publishedData = '<not called>'
+        $script:previewDataJobSettings = '<not called>'
+        $script:publishedDataJobSettings = '<not called>'
         $script:branchEditorCallbacks = $null
         $script:reviewResourceChanges = @()
         $script:reviewResourceChangeNote = $null
@@ -203,8 +337,13 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         $script:environmentWizardBaselineCalls = 0
         if ($Provider -eq 'GitHub') {
             Mock Get-GitHubSetupArtifactsPreview {
-                param($Data)
+                param($Data, $DataJobSettings, $AssetsAndHooks, $RuntimeDependencies, $RuntimeDependencyDefaults, $BuildExportTuning)
                 $script:previewData = $Data
+                $script:previewDataJobSettings = $DataJobSettings
+                $script:previewAssetsAndHooks = $AssetsAndHooks
+                $script:previewRuntimeDependencies = $RuntimeDependencies
+                $script:previewRuntimeDependencyDefaults = $RuntimeDependencyDefaults
+                $script:previewBuildExportTuning = $BuildExportTuning
                 $script:sharedRepositoryPreview = [pscustomobject]@{
                     Repository = $Repository
                     Ref = $Ref
@@ -217,8 +356,13 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
             Mock Get-GitHubCredentialsForEnvironment { $script:credential }
             Mock Get-DataverseServiceAccountUPN { 'service@example.com' }
             Mock Publish-GitHubBranchSetupChange {
-                param($Data)
+                param($Data, $DataJobSettings, $AssetsAndHooks, $RuntimeDependencies, $RuntimeDependencyDefaults, $BuildExportTuning)
                 $script:publishedData = $Data
+                $script:publishedDataJobSettings = $DataJobSettings
+                $script:publishedAssetsAndHooks = $AssetsAndHooks
+                $script:publishedRuntimeDependencies = $RuntimeDependencies
+                $script:publishedRuntimeDependencyDefaults = $RuntimeDependencyDefaults
+                $script:publishedBuildExportTuning = $BuildExportTuning
                 [pscustomobject]@{ BranchName = $ConfiguredBranch; TargetBranch = $ConfiguredBranch; PullRequestUrl = $null; Mode = 'Direct'; HasChanges = $true }
             }
             $script:wizardParameters = @{
@@ -234,22 +378,24 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
                 SharedWorkflowReference = 'stable'
                 UpstreamGitSource = $repoRoot
                 ALM4DataverseRef = 'stable'
-                UseGitHubEnvironments = $true
-                UseRepositoryVariablePrefix = $true
-                EnableEnvironmentApprovals = $false
                 RequiredReviewerIds = @()
-                DeploymentPromotionMode = 'manual-gate-tag'
                 ProviderOptions = [ordered]@{
                     GitHubUseEnvironments = $true
                     GitHubDeploymentPromotionMode = 'manual-gate-tag'
                     GitHubUseRepositoryVariablePrefix = $true
+                    GitHubUseImmutableWifSubject = $true
                 }
             }
         }
         else {
             Mock Get-AzDoSetupArtifactsPreview {
-                param($Data)
+                param($Data, $DataJobSettings, $AssetsAndHooks, $RuntimeDependencies, $RuntimeDependencyDefaults, $BuildExportTuning)
                 $script:previewData = $Data
+                $script:previewDataJobSettings = $DataJobSettings
+                $script:previewAssetsAndHooks = $AssetsAndHooks
+                $script:previewRuntimeDependencies = $RuntimeDependencies
+                $script:previewRuntimeDependencyDefaults = $RuntimeDependencyDefaults
+                $script:previewBuildExportTuning = $BuildExportTuning
                 $script:sharedRepositoryPreview = [pscustomobject]@{
                     Repository = $SharedRepositoryName
                     Ref = $SharedRepositoryRef
@@ -263,8 +409,13 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
             Mock Get-DataverseServiceAccountUPN { 'service@example.com' }
             Mock Get-GitRepoFileContentFromRemoteBranch { '@{ solutions = @() }' }
             Mock Publish-AzDoBranchSetupChange {
-                param($Data)
+                param($Data, $DataJobSettings, $AssetsAndHooks, $RuntimeDependencies, $RuntimeDependencyDefaults, $BuildExportTuning)
                 $script:publishedData = $Data
+                $script:publishedDataJobSettings = $DataJobSettings
+                $script:publishedAssetsAndHooks = $AssetsAndHooks
+                $script:publishedRuntimeDependencies = $RuntimeDependencies
+                $script:publishedRuntimeDependencyDefaults = $RuntimeDependencyDefaults
+                $script:publishedBuildExportTuning = $BuildExportTuning
                 [pscustomobject]@{ BranchName = $ConfiguredBranch; TargetBranch = $ConfiguredBranch; PullRequestUrl = $null; Mode = 'Direct'; HasChanges = $true }
             }
             $script:wizardParameters = @{
@@ -285,6 +436,10 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         }
     }
 
+    AfterAll {
+        Remove-Variable -Name SetupCommandBindingOverrides -Scope Global -ErrorAction SilentlyContinue
+    }
+
     It 'retains configured branches and uses their DEV environment for solutions' {
         $result = & $Wizard @script:wizardParameters
         $result.BranchStates.Count | Should -Be 1
@@ -298,9 +453,24 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         Should -Invoke Confirm-SetupReviewAction -Times 0 -Exactly
     }
 
+    It 'includes DEV environment and publication details in the Azure preview' -Skip:($Provider -ne 'Azure DevOps') {
+        $null = & $Wizard @script:wizardParameters
+
+        $script:previewBranchMappings[0].DevEnvironmentConfiguration.ShortName | Should -Be 'Dev-main'
+        $script:previewBranchSummary['Publish mode'] | Should -Be 'main: direct commit for all branches'
+    }
+
+    It 'skips Azure branch-policy lookup for a repository with no commits' -Skip:($Provider -ne 'Azure DevOps') {
+        $script:existingState.RepositoryHasCommittedHead = $false
+
+        $null = & $Wizard @script:wizardParameters
+
+        Should -Invoke Test-AzDoBranchRequiresPullRequest -Times 0 -Exactly
+    }
+
     It 'starts the branch and environment step complete for a complete saved configuration' {
         Mock Invoke-SetupWizard {
-            $script:branchStepIsComplete = [bool](@($Steps | Where-Object { $_.Name -eq 'Configure branches, dev and deployment envs' })[0].IsComplete)
+            $script:branchStepIsComplete = [bool](@($Steps | Where-Object { $_.Name -eq 'Choose branches and environments' })[0].IsComplete)
             [pscustomobject]@{ BranchStates = @(); PublishResults = @() }
         }
 
@@ -309,13 +479,36 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         $script:branchStepIsComplete | Should -BeTrue
     }
 
+    It 'keeps branch environment peers available from the warning callback' {
+        $script:peerIdentityConfirmation = $null
+        Mock Get-EnvironmentIdentityReuseWarning {
+            if (@($EnvironmentConfigurations).Count -gt 1) {
+                @('The service principal is shared by environments Dev-main and TEST.')
+            }
+        }
+        Mock Invoke-SetupWizard {
+            $branchStep = @($Steps | Where-Object { $_.Name -eq 'Choose branches and environments' })[0]
+            $null = & $branchStep.Warning
+            $script:peerIdentityConfirmation = Confirm-EnvironmentIdentityReuse -EnvironmentState $script:dev
+            [pscustomobject]@{ BranchStates = @(); PublishResults = @() }
+        }
+
+        try {
+            $null = & $Wizard @script:wizardParameters
+            $script:peerIdentityConfirmation | Should -BeFalse
+        }
+        finally {
+            Set-SetupEnvironmentPeerProvider -Provider $null
+        }
+    }
+
     It 'starts the branch and environment step incomplete for <Scenario>' -ForEach @(
         @{ Scenario = 'a saved environment without credentials'; Prepare = { $script:target.Credentials = $null } }
         @{ Scenario = 'a new repository'; Prepare = { $script:wizardParameters.IsNewRepository = $true } }
     ) {
         & $Prepare
         Mock Invoke-SetupWizard {
-            $script:branchStepIsComplete = [bool](@($Steps | Where-Object { $_.Name -eq 'Configure branches, dev and deployment envs' })[0].IsComplete)
+            $script:branchStepIsComplete = [bool](@($Steps | Where-Object { $_.Name -eq 'Choose branches and environments' })[0].IsComplete)
             [pscustomobject]@{ BranchStates = @(); PublishResults = @() }
         }
 
@@ -331,7 +524,7 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
             [pscustomobject]@{ BranchName = 'release'; Environments = @($script:target); ExistingDevEnvironment = $null }
         )
         Mock Invoke-SetupWizard {
-            $branchStep = @($Steps | Where-Object { $_.Name -eq 'Configure branches, dev and deployment envs' })[0]
+            $branchStep = @($Steps | Where-Object { $_.Name -eq 'Choose branches and environments' })[0]
             $script:branchMenuItems = @(& $branchStep.SubItems)
             [pscustomobject]@{ BranchStates = @(); PublishResults = @() }
         }
@@ -364,11 +557,13 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         }
     }
 
-    It 'preserves committed data when the Configure data step is unchanged' {
+    It 'preserves committed data and scheduling when the Configure data step is unchanged' {
         $null = & $Wizard @script:wizardParameters
 
         $script:previewData | Should -BeNullOrEmpty
         $script:publishedData | Should -BeNullOrEmpty
+        $script:previewDataJobSettings | Should -BeNullOrEmpty
+        $script:publishedDataJobSettings | Should -BeNullOrEmpty
     }
 
     It 'passes edited data through preview and apply' {
@@ -381,6 +576,256 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         $script:previewData[0].tableName | Should -Be 'contact'
         @($script:publishedData).Count | Should -Be 1
         $script:publishedData[0].tableName | Should -Be 'contact'
+        $script:publishedDataJobSettings | Should -BeNullOrEmpty
+    }
+
+    It 'passes edited scheduling settings through preview and apply' {
+        $script:dataJobSettingsChanged = $true
+
+        $null = & $Wizard @script:wizardParameters
+
+        $script:previewData | Should -BeNullOrEmpty
+        $script:previewDataJobSettings.MaxParallel | Should -Be 5
+        $script:publishedData | Should -BeNullOrEmpty
+        $script:publishedDataJobSettings.MaxParallel | Should -Be 5
+    }
+
+    It 'rejects an invalid committed scheduler limit before preview' {
+        $configPath = Join-Path $workingRoot 'alm-config.psd1'
+        Set-Content -LiteralPath $configPath -Value "@{`n    dataJobs = @{ maxParallel = 12 }`n}"
+        Mock Write-Host { $script:dataSchedulerWarning = [string]$Object }
+        $script:dataSchedulerWarning = ''
+
+        $null = & $Wizard @script:wizardParameters
+
+        $script:dataSchedulerWarning | Should -Match 'Fix the data scheduling setting before previewing'
+        if ($Provider -eq 'GitHub') {
+            Should -Invoke Get-GitHubSetupArtifactsPreview -Times 0 -Exactly
+        }
+        else {
+            Should -Invoke Get-AzDoSetupArtifactsPreview -Times 0 -Exactly
+        }
+    }
+
+    It 'keeps assets and hooks as an optional step with a direct add subitem' {
+        $null = & $Wizard @script:wizardParameters
+
+        $step = $script:setupWizardStepByName['Configure assets and hooks']
+        $step | Should -Not -BeNullOrEmpty
+        $step.IsOptional | Should -BeTrue
+        $script:setupWizardStepSummary['Configure assets and hooks'] | Should -Be 'Not configured'
+        $subItems = @($script:setupWizardStepSubItems['Configure assets and hooks'])
+        $subItems.Count | Should -Be 1
+        $subItems[0].Label | Should -Be 'Add assets or hooks'
+        $subItems[0].Icon | Should -Be 'plus'
+        $subItems[0].Target.Kind | Should -Be 'Editor'
+    }
+
+    It 'passes configured data folders to the assets and hooks editor' {
+        $script:dataEditorChanged = $true
+
+        $null = & $Wizard @script:wizardParameters
+
+        $script:assetHookEditorDataPath | Should -Contain 'data/contact'
+    }
+
+    It 'preserves committed assets and hooks when the step is unchanged' {
+        $null = & $Wizard @script:wizardParameters
+
+        $script:previewAssetsAndHooks | Should -BeNullOrEmpty
+        $script:publishedAssetsAndHooks | Should -BeNullOrEmpty
+    }
+
+    It 'passes edited assets and hooks through preview and apply' {
+        $script:assetsAndHooksEditorChanged = $true
+
+        $null = & $Wizard @script:wizardParameters
+
+        $script:previewAssetsAndHooks.Assets | Should -Be @('scripts')
+        $script:previewAssetsAndHooks.Hooks['postDeploy'] | Should -Be @('scripts/post.ps1')
+        $script:publishedAssetsAndHooks.Assets | Should -Be @('scripts')
+        $script:publishedAssetsAndHooks.Hooks['postDeploy'] | Should -Be @('scripts/post.ps1')
+    }
+
+    It 'edits the GitHub deployment strategy and falls back when environments are disabled' -Skip:($Provider -ne 'GitHub') {
+        $options = [ordered]@{
+            GitHubUseEnvironments             = $true
+            GitHubDeploymentPromotionMode     = 'environment-approval'
+            GitHubUseRepositoryVariablePrefix = $true
+            GitHubUseImmutableWifSubject      = $false
+        }
+        $script:strategyAnswers = [System.Collections.Generic.Queue[object]]::new()
+        foreach ($answer in @(
+                'Credential storage: GitHub environments'
+                'Repository variables'
+                'Done'
+            )) {
+            $script:strategyAnswers.Enqueue($answer)
+        }
+        Mock Select-FromMenu {
+            $answer = $script:strategyAnswers.Dequeue()
+            $indices = @(
+                for ($index = 0; $index -lt @($Items).Count; $index++) {
+                    if ([string]$Items[$index] -like "$answer*") { $index }
+                }
+            )
+            if ($indices.Count -ne 1) { throw "Menu option '$answer' matched $($indices.Count) items in '$Title'." }
+            return $indices[0]
+        }
+
+        Invoke-SetupGitHubDeploymentStrategyEditor -ProviderOptions $options -ApprovalsAvailable $true | Should -BeTrue
+        $options['GitHubUseEnvironments'] | Should -BeFalse
+        $options['GitHubDeploymentPromotionMode'] | Should -Be 'manual-gate-tag'
+
+        $locked = [ordered]@{
+            GitHubUseEnvironments             = $true
+            GitHubDeploymentPromotionMode     = 'manual-gate-tag'
+            GitHubUseRepositoryVariablePrefix = $false
+            GitHubUseImmutableWifSubject      = $false
+        }
+        Invoke-SetupGitHubDeploymentStrategyEditor -ProviderOptions $locked -ApplyConfig | Should -BeFalse
+        $locked['GitHubUseEnvironments'] | Should -BeTrue
+        $locked['GitHubUseRepositoryVariablePrefix'] | Should -BeFalse
+    }
+
+    It 'summarizes and validates GitHub deployment strategy options' -Skip:($Provider -ne 'GitHub') {
+        Get-SetupGitHubDeploymentStrategySummary -ProviderOptions ([ordered]@{
+                GitHubUseEnvironments = $true
+                GitHubDeploymentPromotionMode = 'environment-approval'
+                GitHubUseRepositoryVariablePrefix = $true
+            }) | Should -Be 'GitHub environments; environment-approval'
+        Get-SetupGitHubDeploymentStrategySummary -ProviderOptions ([ordered]@{
+                GitHubUseEnvironments = $false
+                GitHubDeploymentPromotionMode = 'manual-gate-tag'
+                GitHubUseRepositoryVariablePrefix = $true
+            }) | Should -Be 'Repository variables, prefixed; manual-gate-tag'
+        Get-SetupGitHubDeploymentStrategySummary -ProviderOptions ([ordered]@{
+                GitHubUseEnvironments = $false
+                GitHubDeploymentPromotionMode = 'manual-gate-tag'
+                GitHubUseRepositoryVariablePrefix = $false
+            }) | Should -Be 'Repository variables, unprefixed; manual-gate-tag'
+
+        Assert-SetupGitHubDeploymentStrategy -ProviderOptions ([ordered]@{
+                GitHubUseEnvironments = $true
+                GitHubDeploymentPromotionMode = 'environment-approval'
+                GitHubUseRepositoryVariablePrefix = $true
+            }) | Should -BeNullOrEmpty
+        { Assert-SetupGitHubDeploymentStrategy -ProviderOptions ([ordered]@{
+                    GitHubUseEnvironments = $true
+                    GitHubDeploymentPromotionMode = 'unsupported-mode'
+                    GitHubUseRepositoryVariablePrefix = $true
+                }) } | Should -Throw '*Unsupported GitHubDeploymentPromotionMode*'
+        { Assert-SetupGitHubDeploymentStrategy -ProviderOptions ([ordered]@{
+                    GitHubUseEnvironments = $false
+                    GitHubDeploymentPromotionMode = 'environment-approval'
+                    GitHubUseRepositoryVariablePrefix = $true
+                }) } | Should -Throw '*GitHubUseEnvironments is false*'
+    }
+
+    It 'edits promotion mode and repository variable prefix' -Skip:($Provider -ne 'GitHub') {
+        $options = [ordered]@{
+            GitHubUseEnvironments             = $true
+            GitHubDeploymentPromotionMode     = 'manual-gate-tag'
+            GitHubUseRepositoryVariablePrefix = $true
+            GitHubUseImmutableWifSubject      = $false
+        }
+        $script:strategyModeAnswers = [System.Collections.Generic.Queue[object]]::new()
+        foreach ($answer in @(
+                'DEPLOY promotion mode: manual-gate-tag'
+                'environment-approval'
+                'Repository variable prefix: Enabled'
+                'Use one unprefixed set'
+                'Done'
+            )) {
+            $script:strategyModeAnswers.Enqueue($answer)
+        }
+        Mock Select-FromMenu {
+            $answer = $script:strategyModeAnswers.Dequeue()
+            $indices = @(
+                for ($index = 0; $index -lt @($Items).Count; $index++) {
+                    if ([string]$Items[$index] -like "$answer*") { $index }
+                }
+            )
+            if ($indices.Count -ne 1) { throw "Menu option '$answer' matched $($indices.Count) items in '$Title'." }
+            return $indices[0]
+        }
+
+        Invoke-SetupGitHubDeploymentStrategyEditor -ProviderOptions $options -ApprovalsAvailable $true | Should -BeTrue
+        $options['GitHubDeploymentPromotionMode'] | Should -Be 'environment-approval'
+        $options['GitHubUseRepositoryVariablePrefix'] | Should -BeFalse
+    }
+
+    It 'handles unavailable reviewers and unchanged choices' -Skip:($Provider -ne 'GitHub') {
+        $options = [ordered]@{
+            GitHubUseEnvironments             = $false
+            GitHubDeploymentPromotionMode     = 'manual-gate-tag'
+            GitHubUseRepositoryVariablePrefix = $false
+            GitHubUseImmutableWifSubject      = $false
+        }
+        $script:reviewerUnavailableAnswers = [System.Collections.Generic.Queue[object]]::new()
+        foreach ($answer in @(
+                'Credential storage: Repository variables'
+                'GitHub environments'
+                'DEPLOY promotion mode: manual-gate-tag'
+                'manual-gate-tag'
+                'Repository variable prefix: Disabled'
+                'Prefix variable names'
+                'Done'
+            )) {
+            $script:reviewerUnavailableAnswers.Enqueue($answer)
+        }
+        Mock Select-FromMenu {
+            $answer = $script:reviewerUnavailableAnswers.Dequeue()
+            $indices = @(
+                for ($index = 0; $index -lt @($Items).Count; $index++) {
+                    if ([string]$Items[$index] -like "$answer*") { $index }
+                }
+            )
+            if ($indices.Count -ne 1) { throw "Menu option '$answer' matched $($indices.Count) items in '$Title'." }
+            return $indices[0]
+        }
+
+        Invoke-SetupGitHubDeploymentStrategyEditor -ProviderOptions $options -ApprovalsAvailable $false -BranchCredentialsConfigured $true | Should -BeTrue
+        $options['GitHubUseEnvironments'] | Should -BeTrue
+        $options['GitHubDeploymentPromotionMode'] | Should -Be 'manual-gate-tag'
+        $options['GitHubUseRepositoryVariablePrefix'] | Should -BeTrue
+    }
+
+    It 'returns the accumulated change state when a submenu is cancelled' -Skip:($Provider -ne 'GitHub') {
+        $options = [ordered]@{
+            GitHubUseEnvironments             = $true
+            GitHubDeploymentPromotionMode     = 'manual-gate-tag'
+            GitHubUseRepositoryVariablePrefix = $true
+            GitHubUseImmutableWifSubject      = $false
+        }
+        $script:cancelledSubmenuAnswers = [System.Collections.Generic.Queue[object]]::new()
+        $script:cancelledSubmenuAnswers.Enqueue('Credential storage: GitHub environments')
+        $script:cancelledSubmenuAnswers.Enqueue($null)
+        $script:cancelledSubmenuAnswers.Enqueue('Done')
+        Mock Select-FromMenu {
+            $answer = $script:cancelledSubmenuAnswers.Dequeue()
+            if ($null -eq $answer) { return $null }
+            $indices = @(
+                for ($index = 0; $index -lt @($Items).Count; $index++) {
+                    if ([string]$Items[$index] -like "$answer*") { $index }
+                }
+            )
+            return $indices[0]
+        }
+
+        Invoke-SetupGitHubDeploymentStrategyEditor -ProviderOptions $options -ApprovalsAvailable $true | Should -BeFalse
+    }
+
+    It 'leaves the strategy unchanged when the editor closes' -Skip:($Provider -ne 'GitHub') {
+        $options = [ordered]@{
+            GitHubUseEnvironments             = $false
+            GitHubDeploymentPromotionMode     = 'manual-gate-tag'
+            GitHubUseRepositoryVariablePrefix = $true
+            GitHubUseImmutableWifSubject      = $false
+        }
+        Mock Select-FromMenu { 3 } # Done
+        Invoke-SetupGitHubDeploymentStrategyEditor -ProviderOptions $options -ApprovalsAvailable $false | Should -BeFalse
+        $options['GitHubDeploymentPromotionMode'] | Should -Be 'manual-gate-tag'
     }
 
     It 'moves the GitHub OIDC subject setting into the Advanced submenu' -Skip:($Provider -ne 'GitHub') {
@@ -389,6 +834,71 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         $script:setupWizardSteps | Should -Contain 'Advanced'
         $script:setupWizardSteps | Should -Not -Contain 'Configure GitHub OIDC identity'
         $script:allSetupWizardSteps | Should -Contain 'GitHub OIDC subject format'
+    }
+
+    It 'exposes runtime dependency editors in the Advanced submenu' {
+        $null = & $Wizard @script:wizardParameters
+
+        foreach ($stepName in @('PAC CLI version', 'Node.js version', 'PowerShell module dependencies', 'NuGet dependencies')) {
+            $script:allSetupWizardSteps | Should -Contain $stepName
+        }
+        $script:setupWizardSteps | Should -Contain 'Advanced'
+        $script:setupWizardStepSummary['Advanced'] | Should -Match 'runtime dependencies'
+        $script:setupWizardStepSummary['Advanced'] | Should -Match 'Bicep/Terraform modules'
+        $script:setupWizardStepByName['Advanced'].IsOptional | Should -BeTrue
+    }
+
+    It 'preserves committed runtime dependencies when the editor is unchanged' {
+        $null = & $Wizard @script:wizardParameters
+
+        $script:previewRuntimeDependencies | Should -BeNullOrEmpty
+        $script:publishedRuntimeDependencies | Should -BeNullOrEmpty
+        $script:previewRuntimeDependencyDefaults.IsAvailable | Should -BeTrue
+        $script:publishedRuntimeDependencyDefaults.IsAvailable | Should -BeTrue
+    }
+
+    It 'passes edited runtime dependencies through preview and apply' {
+        $script:runtimeDependencyEdit = $true
+
+        $null = & $Wizard @script:wizardParameters
+
+        $script:previewRuntimeDependencies.NodeVersion | Should -Be '22'
+        $script:publishedRuntimeDependencies.NodeVersion | Should -Be '22'
+        $script:publishedRuntimeDependencyDefaults.NodeVersion | Should -Be '26'
+    }
+
+    It 'exposes build, export and deployment tuning in the Advanced submenu' {
+        $null = & $Wizard @script:wizardParameters
+
+        $script:setupWizardSteps | Should -Contain 'Advanced'
+        foreach ($stepName in @(
+                'Version base and branch overrides'
+                'Export concurrency'
+                'Build concurrency and version collision guard'
+                'Import timeout'
+            )) {
+            $script:allSetupWizardSteps | Should -Contain $stepName
+        }
+        $advancedStep = $script:setupWizardStepByName['Advanced']
+        $advancedStep | Should -Not -BeNullOrEmpty
+        $script:setupWizardStepSummary['Advanced'] | Should -Match 'build, export and deployment tuning'
+    }
+
+    It 'preserves committed tuning when the Advanced step is unchanged' {
+        $null = & $Wizard @script:wizardParameters
+
+        $script:previewBuildExportTuning | Should -BeNullOrEmpty
+        $script:publishedBuildExportTuning | Should -BeNullOrEmpty
+    }
+
+    It 'passes edited tuning through preview and apply' {
+        $script:buildExportTuningEdit = $true
+
+        $null = & $Wizard @script:wizardParameters
+
+        $script:previewBuildExportTuning['export.maxParallel'] | Should -Be 6
+        $script:publishedBuildExportTuning['export.maxParallel'] | Should -Be 6
+        $script:publishedBuildExportTuning['build.versionCollisionGuard'] | Should -BeFalse
     }
 
     It 'uses the editable shared repository selection for artifact previews' {
@@ -481,7 +991,7 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         [System.Array]::IndexOf($script:setupWizardSteps, 'Choose publication method') |
             Should -BeGreaterThan ([System.Array]::IndexOf($script:setupWizardSteps, 'Define shared repository update strategy'))
         [System.Array]::IndexOf($script:setupWizardSteps, 'Choose publication method') |
-            Should -BeLessThan ([System.Array]::IndexOf($script:setupWizardSteps, 'Configure branches, dev and deployment envs'))
+            Should -BeLessThan ([System.Array]::IndexOf($script:setupWizardSteps, 'Choose branches and environments'))
     }
 
     It 'requires mutable state when GitHub shared workflow configuration is empty' -Skip:($Provider -ne 'GitHub') {
@@ -496,7 +1006,7 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         $script:credential.AuthType = 'Secret'
         $script:credential | Add-Member -NotePropertyName ClientSecret -NotePropertyValue 'must-not-be-shown' -Force
         if ($Provider -eq 'GitHub') {
-            $script:wizardParameters.EnableEnvironmentApprovals = $true
+            $script:wizardParameters.ProviderOptions['GitHubDeploymentPromotionMode'] = 'environment-approval'
             $script:wizardParameters.RequiredReviewerIds = @(42)
         }
 
@@ -818,14 +1328,13 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
             $edited = & $EditEnvironmentScriptBlock @($added, $script:target) $added 0
             return @($edited)
         }
-        Set-Variable -Name SetupCommandBindingOverrides -Scope Global -Value @{
-            'Read-TextWithDefault' = {
+        $bindingOverrides = Get-Variable -Name SetupCommandBindingOverrides -Scope Global -ValueOnly
+        $bindingOverrides['Read-TextWithDefault'] = {
                 [CmdletBinding()]
                 param($Prompt, $DefaultValue, $PromptGuidanceLines, $PromptGuidanceDocRelativePath, $PromptGuidanceRef)
                 $null = @($Prompt, $PromptGuidanceLines, $PromptGuidanceDocRelativePath, $PromptGuidanceRef)
                 if ($DefaultValue) { return $DefaultValue }
                 return 'UAT'
-            }
         }
 
         try {
@@ -860,7 +1369,7 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         $script:incompleteWarning = @()
         Mock Write-Host { $script:incompleteWarning += [string]$Object }
         Mock Invoke-SetupWizard {
-            $branchStep = @($Steps | Where-Object { $_.Name -eq 'Configure branches, dev and deployment envs' })[0]
+            $branchStep = @($Steps | Where-Object { $_.Name -eq 'Choose branches and environments' })[0]
             $script:branchMenuItems = @(& $branchStep.SubItems)
             try {
                 & $branchStep.Action | Out-Null
@@ -907,8 +1416,8 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         Mock Invoke-SetupWizard {
             $steps = @($Steps)
             $script:optionalStepNames = @($steps.Name)
-            $script:optionalBranchStep = @($steps | Where-Object { $_.Name -eq 'Configure branches, dev and deployment envs' })[0]
-            $script:optionalSettingsStep = @($steps | Where-Object { $_.Name -eq 'Configure organization and Power Platform settings' })[0]
+            $script:optionalBranchStep = @($steps | Where-Object { $_.Name -eq 'Choose branches and environments' })[0]
+            $script:optionalSettingsStep = @($steps | Where-Object { $_.Name -eq 'Configure environment settings' })[0]
             $script:optionalSolutionsStep = @($steps | Where-Object { $_.Name -eq 'Configure solutions' })[0]
             $script:optionalCheckerStep = @($steps | Where-Object { $_.Name -eq 'Configure Solution Checker' })[0]
             $script:optionalComponentStep = @($steps | Where-Object { $_.Name -eq 'Configure plug-ins, Code Apps and web resources' })[0]
@@ -942,13 +1451,13 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
         [Array]::IndexOf($script:optionalStepNames, 'Configure solutions') |
             Should -BeLessThan ([Array]::IndexOf($script:optionalStepNames, 'Configure Solution Checker'))
         [Array]::IndexOf($script:optionalStepNames, 'Configure Solution Checker') |
-            Should -BeLessThan ([Array]::IndexOf($script:optionalStepNames, 'Configure organization and Power Platform settings'))
+            Should -BeLessThan ([Array]::IndexOf($script:optionalStepNames, 'Configure environment settings'))
     }
 
     It 'keeps per-branch environment settings inside the branch and environment step' {
         $null = & $Wizard @script:wizardParameters
 
-        $script:setupWizardSteps | Should -Contain 'Configure branches, dev and deployment envs'
+        $script:setupWizardSteps | Should -Contain 'Choose branches and environments'
         $script:setupWizardSteps | Should -Not -Contain 'Continue DEV access'
         $script:setupWizardSteps | Should -Not -Contain 'Configure DEV environments'
         $script:setupWizardSteps | Should -Not -Contain 'Configure deployment environments'
@@ -961,13 +1470,78 @@ Describe '<Provider> branch-aware setup orchestration' -ForEach @(
     It 'keeps default-branch workflow availability and retires removed branch deployment workflows' -Skip:($Provider -ne 'GitHub') {
         $script:existingState.DeploymentBranchMappings += [pscustomobject]@{ BranchName = 'retired'; Environments = @(); ExistingDevEnvironment = $null }
         $script:mappings = @([pscustomobject]@{ BranchName = 'release'; DevEnvironmentConfiguration = $script:dev; ExistingDevEnvironment = $script:dev; Environments = @($script:target) })
-        $script:wizardParameters.UseGitHubEnvironments = $false
+        $script:wizardParameters.ProviderOptions['GitHubUseEnvironments'] = $false
         $result = & $Wizard @script:wizardParameters
         $result.BranchStates[0].BranchName | Should -Be release
         $result.PublishResults.ConfiguredBranch | Should -Be 'main'
         Should -Invoke Publish-GitHubBranchSetupChange -Times 1 -Exactly -ParameterFilter {
             $ConfiguredBranch -eq 'main' -and @($DeployWorkflowBranchDefinitions).Count -eq 2
         }
+    }
+}
+
+Describe 'GitHub branch-aware setup apply' {
+    BeforeAll {
+        $repositoryRoot = Split-Path $PSScriptRoot -Parent
+        $ast = Get-SetupProviderAst -RepositoryRoot $repositoryRoot -EntryPoint 'setup-github.ps1'
+        foreach ($definition in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
+            Set-Item -Path "Function:$($definition.Name)" -Value $definition.Body.GetScriptBlock()
+        }
+    }
+
+    It 'loads existing configuration from the selected repository clone' {
+        $cloneRoot = Join-Path $TestDrive 'github-apply'
+        $script:existingConfigurationPath = $null
+        Mock Assert-SetupGitHubDeploymentStrategy {}
+        Mock Get-GitHubSetupRemovedBranchName { @() }
+        Mock Get-AlmSetupBuildValidationEnvironmentMap { [ordered]@{} }
+        Mock Get-OptionalAlmConfigForSetup {
+            param($ConfigPath)
+            $script:existingConfigurationPath = $ConfigPath
+            [ordered]@{}
+        }
+        Mock Get-AlmSetupConfiguration { [ordered]@{} }
+        Mock Get-GitHubSetupDeployWorkflowDefinition { @() }
+        Mock Invoke-WithErrorHandling {
+            [pscustomobject]@{
+                BranchName = 'main'
+                TargetBranch = 'main'
+                PullRequestUrl = $null
+                Mode = 'Direct'
+                HasChanges = $true
+            }
+        }
+
+        $wizardState = [pscustomobject]@{
+            BranchStates = @([pscustomobject]@{
+                BranchName = 'main'
+                BuildValidationEnabled = $false
+                BuildValidationEnvironmentConfiguration = $null
+                BuildValidationBaselineRelease = ''
+            })
+            UseImmutableWifSubject = $true
+            SolutionResult = $null
+            SolutionSourceBranch = $null
+            DataEntriesChanged = $false
+            SolutionCheckerSettingsConfigured = $false
+            AssetsAndHooksChanged = $false
+            BuildExportTuningChanged = $false
+            BuildExportTuning = $null
+            PublishPlan = [pscustomobject]@{ TargetBranch = 'main' }
+        }
+
+        Invoke-GitHubBranchAwareSetupApply `
+            -CloneRoot $cloneRoot `
+            -CopyRoot (Join-Path $repositoryRoot 'copy-to-your-repo') `
+            -DefaultBranch 'main' `
+            -ExistingSetupState ([pscustomobject]@{}) `
+            -SharedWorkflowRepository 'owner/shared' `
+            -SharedWorkflowReference 'stable' `
+            -PromotionMode 'manual-gate-tag' `
+            -WizardState $wizardState `
+            -ProviderOptions ([ordered]@{}) | Out-Null
+
+        $script:existingConfigurationPath | Should -Be (Join-Path $cloneRoot 'alm-config.psd1')
     }
 }
 

@@ -56,15 +56,37 @@ does not stop at a reconciliation prompt. The scenario creates Entra app registr
 and a GitHub environment per deployment target, so use a disposable repository and
 tenant.
 
-`github-solutions-advanced-settings` expects an existing configured repository and
-accepts the suggested shared workflow repository update strategy when one is pending. It
-edits the global Solution Checker settings, edits one solution's advanced settings and
-checker override, reopens that solution from the setup-map subitem, completes the
-remaining optional steps, previews the change and applies it with a direct commit to the
-default branch. Inspect the committed `alm-config.psd1` to confirm the global enabled,
-fail threshold and the per-solution fail threshold and enabled override were written
-while existing `serviceAccountUpnConfigKey`, `codeApps`, `codeAppPublishMethod` and
-mappings were kept.
+`github-solutions-advanced-settings` expects an existing configured repository with a
+`scripts` folder that contains `e2e-post-deploy.ps1`, and a shared repository with
+`custom-hooks/e2e-pre-build.ps1`. It accepts the suggested shared workflow repository
+update strategy when one is pending. It edits the global Solution Checker settings, edits
+one solution's advanced settings and checker override, adds the `scripts` asset, adds the
+repository `postDeploy` hook and the shared `[alm]` `preBuild` hook, reopens that solution
+from the setup-map subitem, completes the remaining optional steps, previews the change and
+applies it with a direct commit to the default branch. Inspect the committed
+`alm-config.psd1` to confirm the global enabled, fail threshold and the per-solution fail
+threshold and enabled override were written, `assets` and `hooks` were added, and existing
+`serviceAccountUpnConfigKey`, `codeApps`, `codeAppPublishMethod` and mappings were kept.
+After the apply, run BUILD and confirm its log contains both E2E hook messages, which
+proves the packaged repository hook and the shared `[alm]` hook executed.
+
+`github-runtime-dependencies` expects an existing configured repository and leaves the
+shared workflow repository unchanged. It rejects an invalid PAC CLI version, then writes
+explicit PAC, Node.js, module and NuGet overrides, previews the `alm-config.psd1` change,
+and applies it with a direct commit. Confirm the committed file contains the four
+dependency values and retains any module entries the repository already had. Run
+`github-runtime-dependencies-reset` next to reset every item; confirm the four application
+keys are removed so the shared defaults apply again.
+
+`github-build-export-tuning` expects an existing configured repository and an unchanged
+shared repository. It accepts the suggested shared workflow repository update strategy
+when one is pending, edits the default version base, adds a `release/1.x` branch override,
+raises export parallelism, disables the version collision guard and changes the import
+timeout, then previews the `alm-config.psd1` diff and applies it with a direct commit.
+Inspect the committed file to confirm the new values and that unrelated solutions, data,
+assets and hooks were preserved. Run `github-build-export-tuning-reset` next to reset every
+override; confirm the supported keys are removed, unknown sibling keys remain, and the
+shared defaults apply again.
 
 Each run writes to `TestResults/setup-e2e/<timestamp>-<provider>-<mode>/`:
 

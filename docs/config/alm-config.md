@@ -39,17 +39,95 @@ An empty `solutions = @()` is supported for data-only or hook-only projects. The
 template's `data` entries are commented examples; uncomment and edit them for the tables
 you want to version.
 
+### Bicep and Terraform modules
+
+Declare infrastructure modules in the top-level `modules` array. BUILD validates
+them and DEPLOY deploys them automatically. Each entry must contain:
+
+- `type`: `bicep` or `terraform`.
+- `path`, identifying a repository-local file or folder.
+- `scope`, describing the Azure deployment scope.
+- Built-in deployment requires `path` to a repository-local Bicep template or
+  Terraform root configuration.
+- Source or registry references are not supported because deployment uses the
+  module files packaged by BUILD.
+- Optional `parameters`: a map whose keys are the parameter names exposed by the
+  module. Values may be environment-variable names or descriptors with `env` and
+  `optional = $true`.
+
+BUILD and deployment resolve parameters from the process environment. Required
+variables must be present; optional variables may be absent and are omitted so
+the module default applies. An explicitly present empty value is passed through,
+but may not be valid for the module's parameter type.
+This keeps secrets and target-specific values out of `alm-config.psd1`. BUILD
+validates the module declarations before packing and fails early when a type,
+path, parameter map, scope, or environment variable is invalid. Guided setup edits
+the declaration and validates its shape, but does not read environment-variable
+values.
+
+For Bicep, DEPLOY reads parameter types from the compiled template. Environment
+values for `string` and `secureString` are literal, including values such as
+`true` or `123`. Use JSON for other types: for example, `42` for `int`, `true`
+or `false` for `bool`, `[1,2]` for `array`, and `{"name":"example"}` for
+`object` or `secureObject`. Nullable non-string parameters also accept JSON
+`null`. Invalid values, undeclared parameters, and missing template-required
+parameters fail deployment without reporting their values. Secret-bearing
+parameter files are access-restricted and removed after deployment.
+
+Local module paths are packaged automatically, but dependencies outside those
+paths must be listed explicitly in [`assets`](#assets), using their repository
+paths. For example, list `infrastructure/shared.bicep` for a Bicep file that
+references that sibling, or `infrastructure/shared` for a Terraform root at
+`infrastructure/app` using `../shared`. Assets are staged before validation.
+Terraform validation uses a filtered temporary copy of the staged module and
+asset paths, preserving their relative layout; its generated files are removed
+after validation.
+
+For `resourceGroup` and `subscription` scopes, `subscriptionId` and
+`resourceGroup` contain environment-variable names, not Azure values. BUILD and
+DEPLOY resolve them for the target environment at runtime. The variables must be
+present and non-empty because they identify the deployment target.
+
+Terraform modules receive the resolved scope through the reserved
+`TF_VAR_alm_scope_type`, `TF_VAR_alm_subscription_id`,
+`TF_VAR_alm_resource_group`, `TF_VAR_alm_location`, and
+`TF_VAR_alm_management_group_id` inputs. Use the corresponding Terraform
+variables when the module needs the declared target; `ARM_SUBSCRIPTION_ID` and
+the authenticated `ARM_TENANT_ID` are also set for the Azure provider.
+The names `alm_scope_type`, `alm_subscription_id`, `alm_resource_group`,
+`alm_location`, and `alm_management_group_id` are reserved and cannot be used
+as module parameter names.
+
+```powershell
+modules = @(
+    @{
+        type = 'bicep'
+        path = 'infrastructure/main.bicep'
+        scope = @{
+            type = 'resourceGroup'
+            subscriptionId = 'AZURE_SUBSCRIPTION_ID'
+            resourceGroup = 'AZURE_RESOURCE_GROUP'
+        }
+        parameters = @{
+            location = @{ env = 'AZURE_LOCATION'; optional = $true }
+            environmentName = 'TARGET_ENVIRONMENT'
+        }
+    }
+)
+```
+
 ## Settings At A Glance
 
 | Setting | Type | Default or template value |
 | --- | --- | --- |
 | `solutions` | Array of hashtables | Empty in the template; list solutions in dependency order. Each entry can set `mappings`, `codeApps`, `deployUnmanaged` and other per-solution options. |
+| `modules` | Array of hashtables | Empty; optional Bicep/Terraform modules whose parameters are populated from environment variables during BUILD and deployment. |
 | `buildVersion` | Hashtable | Shared default is `'1.0'`; optional MAJOR.MINOR override and full-branch overrides. |
 | `export` | Hashtable | Up to two concurrent package exports; a shared limit of four operations with version updates. |
 | `build` | Hashtable | Parallel build commands and packing (two at a time); version collision guard enabled. |
-| `data` | Array of table-name strings or hashtables | Empty in the template; declarative configuration data entries. See [Version configuration data](../usage/versioning-configuration-data.md). |
+| `data` | Array of table-name strings or hashtables | Empty in the template; configuration data entries. See [Version configuration data](../usage/versioning-configuration-data.md). |
 | `dataJobs` | Hashtable | `@{ maxParallel = 2 }`; maximum concurrent data jobs when entries declare `dependsOn`. |
-| `assets` | Array of paths | `@()` in the template; declarative `data` folders are packaged automatically. |
+| `assets` | Array of paths | `@()` in the template; configured `data` folders are packaged automatically. |
 | `hooks` | Hashtable of script-path arrays | Empty in the template. |
 | `organizationSettings`, `orgDbOrgSettings` | Hashtable of setting names to values | Empty; applied before deployment. |
 | `postDeployOrganizationSettings`, `postDeployOrgDbOrgSettings` | Hashtable of setting names to values | Empty; applied after the `postDeploy` hook. |
@@ -59,6 +137,13 @@ you want to version.
 | `nugetDependencies` | Hashtable of NuGet package identifiers and exact versions | `DotLiquid = '2.3.260'`; downloaded from nuget.org and cached under `HOME/.alm4dataverse/tools/nuget`. |
 | `pacCliVersion` | String | `'2.16.1'`. |
 | `nodeVersion` | String | `'26'`; used only by BUILD/IMPORT when at least one solution configures `codeApps`. |
+| `azureCliVersion` | String | `'2.77.0'`; exact Azure CLI version required by infrastructure tooling. |
+| `bicepCliVersion` | String | `'0.37.4'`; exact Bicep CLI version required by infrastructure tooling. |
+| `terraformCliVersion` | String | `'1.13.3'`; exact Terraform CLI version required by infrastructure tooling. |
+
+When infrastructure modules are configured, Bicep and Terraform archives are downloaded
+only after their vendor-published SHA-256 digests have been checked. The verified tools
+are cached under the runner user's `.alm4dataverse/tools` directory.
 | `importTimeoutSeconds` | Number of seconds | `10800` per import. |
 | `provider` | String | Empty until setup; `GitHub` or `azDO`. |
 | `repository`, `ref` | Strings | Shared ALM4Dataverse repository and source ref used by generated callers. |
@@ -67,12 +152,62 @@ you want to version.
 | `GitHubUseRepositoryVariablePrefix` | Boolean | `$true`; prefix repository-level variables by environment. |
 | `GitHubUseImmutableWifSubject` | Boolean | `$false`; use immutable owner/repository IDs in GitHub OIDC subjects. |
 | `azDOUseAlm4DataverseExtension` | Boolean | `$true`; use the ALM4Dataverse Azure DevOps extension. |
+| `runner` | Hashtable | Optional provider defaults and per-job overrides; omitted settings retain current hosted-runner defaults. |
 | `branches` | Hashtable keyed by branch name | Per-branch development, deployment, and BUILD-validation environment names. |
 | `branches.<branch>.buildValidation.baselineRelease` | String | `''`; no baseline for that branch. |
 | `buildValidation.baselineRelease` | String | Legacy fallback for configurations without a branch-specific baseline. |
 | `solutionCheck` | Hashtable | `enabled = $false` in the template; full settings below. |
 
 ## Configuration Sections
+
+### Job runners
+
+The optional `runner` setting controls where generated build, export, import,
+deployment jobs run. It is provider-specific because GitHub
+Actions uses runner labels while Azure DevOps uses agent pools and demands.
+
+Each provider can define a `default`, then override only selected job scopes in
+`jobs`. Supported scopes are `build`, `export`, `import`, and `deployment`. A
+missing setting preserves the existing hosted-runner defaults.
+
+```powershell
+runner = @{
+    GitHub = @{
+        default = @{
+            runsOn = @('ubuntu-latest')
+        }
+        jobs = @{
+            deployment = @{
+                runsOn = @('self-hosted', 'linux', 'x64', 'dataverse-deployment')
+            }
+        }
+    }
+    azDO = @{
+        default = @{
+            pool = @{
+                vmImage = 'ubuntu-latest'
+            }
+        }
+        jobs = @{
+            deployment = @{
+                pool = @{
+                    name = 'Contoso-Production'
+                    demands = @('Agent.OS -equals Linux')
+                }
+            }
+        }
+    }
+}
+```
+
+GitHub `runsOn` labels must all match the selected self-hosted runner. Azure
+DevOps uses either `pool.vmImage` for a Microsoft-hosted agent or `pool.name`
+for a self-hosted pool; do not specify both. `pool.demands` restricts which
+agents in a self-hosted pool may run the job.
+
+Both providers also accept an optional `container.image` in a default or job
+override. This selects a job container; it does not replace the host runner or
+agent pool. The image must be available to the selected provider and runner.
 
 ### Setup Metadata and Branch Environments
 
@@ -159,9 +294,31 @@ retained; branch publications that already succeeded are not rolled back.
 
 The legacy top-level `buildValidation.baselineRelease` remains a fallback for
 older configurations. New setup writes the baseline under each branch's
-`buildValidation` entry. `solutionCheck.enabled` remains the global switch for
+`buildValidation` entry. The legacy fallback is edited by the Advanced
+[build, export and deployment tuning](../setup/build-export-tuning.md) editor, and
+apply no longer resets it. `solutionCheck.enabled` remains the global switch for
 running Solution Checker; setup enables it when BUILD validation is enabled for at
-least one branch.
+least one branch unless you review and save the guided Solution Checker step.
+
+#### Configuration ownership
+
+Setup classifies every key present in `alm-config.psd1` before preview and Apply:
+
+- **Setup-managed**: a guided editor writes the value, including the GitHub
+  deployment strategy, branches, solutions, data, assets, hooks, settings maps and
+  runtime tuning.
+- **Preserved-but-not-editable**: supported runtime configuration that setup does
+  not rewrite, such as an extra property beside a managed block or a branch,
+  mapping or data-entry member that has no guided editor.
+- **Unsupported**: a root key that neither guided setup nor the automation recognizes,
+  or a hook stage the runtime never invokes.
+
+The Preview step and the Advanced **Configuration ownership** item list every
+preserved and unsupported entry, and the setup-map summary warns when unsupported
+keys exist. Setup reports the status but never executes scriptblocks or rewrites a
+preserved value. Unknown properties on an existing branch entry and inside its
+`buildValidation` block are copied into the regenerated branches block, so a later
+setup edit cannot silently drop them.
 
 ### Organization Settings
 
@@ -318,7 +475,9 @@ buildVersion = @{
 
 The shared configuration defaults `buildVersion.default` to `'1.0'`. Set
 `default` to override the base for unlisted branches, and add entries under
-`branches` for branch-specific release lines.
+`branches` for branch-specific release lines. The guided setup **Advanced** step edits both
+values and validates branch names and version formats before Apply; see
+[configure build, export and deployment tuning](../setup/build-export-tuning.md).
 
 > [!NOTE]
 > **Advanced: version derivation.** Branch keys are full branch names, including
@@ -408,13 +567,16 @@ entry. Select the step to review the component table, map an individual componen
 a custom mapping, edit or remove an existing entry, or refresh discovery.
 
 The source-path browser is rooted at the temporary repository working tree used by
-setup. It is deliberately live: **Refresh folder list from disk** rescans files added
-while setup is open, and **Fetch `<branch>` from remote and refresh** fast-forwards a
-clean checkout after files were committed and pushed from another window. Remote
-refresh refuses to overwrite local changes. A path can also be entered manually, but
-the source must exist below the repository root before Apply.
+setup. It is deliberately live: browser setup shows breadcrumbs, filterable folder and
+file tiles with component markers, and a path field; console setup shows a breadcrumb,
+the current folder as a table, and a searchable list. **Refresh** (console: **Refresh folder list
+from disk**) rescans files added while setup is open, and **Fetch `<branch>` and refresh**
+fast-forwards a clean checkout after files were committed and pushed from another window.
+Remote refresh refuses to overwrite local changes. A repository path can also be typed,
+but it must exist below the repository root before Apply; an absolute or `%VARIABLE%`
+source is accepted without browsing because it exists only during BUILD.
 
-The generated configuration uses the existing runtime contracts:
+The generated configuration uses the following supported format:
 
 ```powershell
 solutions = @(
@@ -479,6 +641,10 @@ export = @{
 | `export.maxParallel` | Integer, `1` to `8` | `2` | Maximum simultaneous package exports, including both packages of the same solution. |
 | `export.maxConcurrentOperations` | Integer, `1` to `8` | `4` | Shared limit for package exports and environment version updates. Per-solution parallel hooks can use their provided `OperationBudget` to share this limit. |
 
+The guided setup **Advanced** step edits these values and explains their effect on
+throughput and environment load; see
+[configure build, export and deployment tuning](../setup/build-export-tuning.md).
+
 Missing, null, or empty optional settings use the defaults; an explicit `$false`
 is preserved. Invalid types or out-of-range limits fail with a configuration error.
 Unpacking, change detection, and version updates run in configured solution order.
@@ -508,6 +674,9 @@ build = @{
 | `build.parallel` | Boolean | `$true` | Run eligible build commands and solution packs in parallel within their respective stages; `$false` runs both stages sequentially. |
 | `build.maxParallel` | Integer, `1` to `8` | `2` | Maximum concurrent build commands or solution packs within each stage. |
 | `build.versionCollisionGuard` | Boolean | `$true` | Rejects different solution package content sharing the same solution version. Set to `$false` to disable the check. |
+
+The guided setup **Advanced** step edits these values, including the collision guard; see
+[configure build, export and deployment tuning](../setup/build-export-tuning.md).
 
 Missing, null, or empty optional settings use the defaults; an explicit `$false`
 is preserved. Invalid types or out-of-range limits fail with a configuration error.
@@ -556,14 +725,17 @@ Each entry has these properties:
   SolutionPackager directive.
 - `source` (required): Path to the source file or folder. Relative paths are
   resolved from the repository root; absolute paths and `%variable%`
-  environment-variable references are also supported.
+  environment-variable references are also supported. The guided source picker can
+  browse repository paths or accept an absolute path or `%VARIABLE%` reference that
+  only exists in the build environment.
 - `destination` (required): Path or pattern in the solution package. Relative
   paths are resolved from that solution's folder; absolute paths and
   `%variable%` references are also supported.
 - `buildCommand` (optional): Command to run before packing this mapping's
   source during BUILD. EXPORT does not run build commands. It uses `executable`,
   an `arguments` array, optional `workingDirectory`, optional `parallel`
-  (default `$true`), and an optional `name` used in build logs.
+  (default `$true`), and an optional `name` used in build logs. Guided setup edits
+  all five fields and preserves any other keys in the existing command.
 
 Source paths are checked after build commands run. The mapping array's order is
 preserved in the generated mapping XML and therefore determines precedence
@@ -633,9 +805,14 @@ is replaced by `default` in the filtered form.
 
 See the task-focused [organization and Power Platform settings setup guide](../setup/configuration-settings.md).
 
+Guided setup edits the common fields and a typed **Advanced query, matching and
+deletion fields** submenu for filters, ordering, matching, lookup, write behavior,
+deletion state and cmdlet parameter overrides. The per-entry **Advanced editing**
+option remains available for the complete PowerShell expression, including FetchXML.
+
 Use `data` to version small, intentional sets of configuration or reference records
 with your solutions. EXPORT writes each entry to a folder of JSON files, BUILD packages
-those folders, and DEPLOY, IMPORT and BUILD validation upsert them after solutions are
+those folders, and DEPLOY, IMPORT and BUILD validation create or update them after solutions are
 imported. The operations use `Get-DataverseRecord`, `Set-DataverseRecordsFolder`,
 `Get-DataverseRecordsFolder`, `Set-DataverseRecord` and `Remove-DataverseRecord`, so the
 folder format remains compatible with existing hook scripts.
@@ -671,7 +848,7 @@ For a task-focused guide, including migration from hooks, see
 ```
 
 Each entry is a table logical name string or a hashtable. Entries deploy in the listed
-order, which must be dependency order: upsert referenced tables before the tables that
+order, which must be dependency order: create or update referenced tables before the tables that
 look them up. Deletion markers are processed in reverse order.
 
 | Property | Phase | Behavior |
@@ -696,7 +873,7 @@ EXPORT runs the entries after all solutions are exported, unpacked and versioned
 before the `postExport` hook. BUILD validates the entries and copies every existing
 folder into the artifact even when it is not listed in `assets`; a folder that does not
 exist yet is skipped, so you can commit the configuration before the first export.
-DEPLOY, IMPORT and BUILD validation upsert the entries after customizations are
+DEPLOY, IMPORT and BUILD validation create or update the entries after customizations are
 published, then process deletion markers, and finally run the `postDeploy` hook. A
 missing folder is skipped at deployment, so an older artifact still deploys.
 
@@ -708,7 +885,8 @@ The scheduler applies the same dependency graph to export, upsert and deletion p
   historical serial order and needs no connection cloning.
 - With `dependsOn`, an entry waits only for the named jobs. Independent entries can run
   concurrently up to `dataJobs.maxParallel` (1 to 8; default 2). `maxParallel = 1`
-  forces sequential execution.
+  forces sequential execution. Guided setup edits this value under the data step's
+  **Advanced settings** subitem and preserves other `dataJobs` keys.
 - Deletion inverts the graph: an entry is processed only after every entry that depends
   on it. The default chain therefore deletes in reverse listed order.
 - Entries with a custom `onDelete` scriptblock disable parallel execution for the
@@ -835,7 +1013,11 @@ moves that configuration data cannot express, see
 
 ### Assets
 
-Extra folders or files to include in build artifacts, copied verbatim to the artifacts directory.
+Extra folders or files to include in build artifacts. Without Terraform modules,
+assets are copied verbatim. With Terraform modules configured, BUILD excludes
+Terraform state and `.terraform` directories. Assets overlapping a Terraform
+module path also retain that module copy's filtering of common variable, plan,
+and credential filenames. Other asset contents are copied as-is.
 
 ```powershell
 assets = @(
@@ -852,7 +1034,15 @@ entry; listing a parent folder such as `data` still works and is not copied twic
 > [!IMPORTANT]
 > Include every application-owned deployment hook and its supporting files in `assets`.
 > Listing a hook does not automatically package its script. Do not include credentials
-> or environment-specific secrets in assets.
+> or environment-specific secrets in assets. Also exclude Terraform variable
+> files and saved plans. When Terraform modules are configured, BUILD omits files named
+> `*.tfstate` and their backups, and `.terraform` directories, even if explicitly
+> listed as assets or found in automatically packaged data folders. Without
+> Terraform modules, assets and data folders are not filtered. This filename filtering is
+> not secret-content detection; keep sensitive files out of all packaged paths.
+
+Guided setup can edit assets and hooks with the
+[assets and hooks step](../setup/assets-and-hooks.md).
 
 ### Hooks
 
@@ -862,11 +1052,11 @@ Scripts can use the built-in `Rnwood.Dataverse.Data.PowerShell` PowerShell modul
 
 You can also include any other PowerShell module from the [PowerShell Gallery](https://powershellgallery.com) by including it in the `scriptDependencies` section. See below.
 
-For configuration or reference records, prefer the declarative
+For configuration or reference records, prefer the
 [`data`](#configuration-data) setting over a hook; see
 [Version configuration data](../usage/versioning-configuration-data.md). Example hooks:
 
-- [Advanced data import and export with hooks](example-hooks/data-import-export.md) (hook-driven data moves for cases the declarative setting cannot express)
+- [Advanced data import and export with hooks](example-hooks/data-import-export.md) (hook-driven data moves for cases the `data` setting cannot express)
 
 ```powershell
 hooks = @{
@@ -891,12 +1081,12 @@ hooks = @{
 | `preExportSolution` | EXPORT | Before each solution's package exports begin. |
 | `parallelExportSolution` | EXPORT | Started alongside each solution's package exports. EXPORT waits for it before unpacking and comparing that solution. With sequential export, it runs synchronously before the solution is exported. |
 | `postExportSolution` | EXPORT | After each solution is unpacked and compared. With parallel export, hooks for different solutions can run concurrently with remaining exports. |
-| `postExport` | EXPORT | After all solutions are exported, unpacked and versioned, and after declarative `data` entries are exported. |
+| `postExport` | EXPORT | After all solutions are exported, unpacked and versioned, and after configured `data` entries are exported. |
 | `preBuild` | BUILD, IMPORT | Before solutions are packed. |
 | `postBuild` | BUILD, IMPORT | After solutions are packed and assets copied. |
 | `preDeploy` | DEPLOY, IMPORT, BUILD validation | Before solutions are staged or imported. |
 | `dataMigrations` | DEPLOY, IMPORT, BUILD validation | After solutions are staged, before upgrades are applied. Use it to relocate data before columns are removed. |
-| `postDeploy` | DEPLOY, IMPORT, BUILD validation | After customizations are published, processes activated, and declarative `data` entries are deployed. |
+| `postDeploy` | DEPLOY, IMPORT, BUILD validation | After customizations are published, processes activated, and configured `data` entries are deployed. |
 
 Hooks run in their listed order, and a missing or failing hook fails the operation. `IMPORT` runs the build hooks and then the deployment hooks; it does not run export hooks. BUILD validation runs the selected package's deployment hooks, including data migrations, and also runs the baseline package's hooks when a baseline is configured.
 
@@ -963,6 +1153,21 @@ hooks = @{
 ```
 
 The placeholder is replaced with the absolute path before execution, allowing you to use custom hook scripts provided by the ALM4Dataverse fork.
+
+### Runtime and dependency versions
+
+`pacCliVersion`, `nodeVersion`, `scriptDependencies` and `nugetDependencies` are merged
+over [`alm-config-defaults.psd1`](../../alm-config-defaults.psd1). Omit a key to inherit
+the shared default. The guided setup **Advanced** step edits application overrides, shows
+the shared value, and resets an item by removing its key. See
+[configure runtime and dependency versions in guided setup](../setup/runtime-dependencies.md).
+
+| Setting | Resolved by | Notes |
+| --- | --- | --- |
+| `pacCliVersion` | BUILD, EXPORT, DEPLOY, IMPORT | BUILD records the installed version in `scriptDependencies.lock.json`. |
+| `nodeVersion` | BUILD, IMPORT | Installed only when a solution configures `codeApps`. |
+| `scriptDependencies` | BUILD, EXPORT, DEPLOY, IMPORT | BUILD records the exact loaded versions in the lock file. |
+| `nugetDependencies` | BUILD, EXPORT, DEPLOY, IMPORT | Exact versions; DEPLOY and IMPORT load the assemblies for filtered placeholders. |
 
 ### Script Dependencies
 
@@ -1063,7 +1268,9 @@ The `importTimeoutSeconds` setting is passed to `Import-DataverseSolution` for e
 importTimeoutSeconds = 10800
 ```
 
-Increase this value if solution imports time out in large or complex environments.
+Increase this value if solution imports time out in large or complex environments. The
+guided setup **Advanced** step edits it; see
+[configure build, export and deployment tuning](../setup/build-export-tuning.md).
 
 The CI job also has a timeout covering installation, all imports, and hooks. Shipped jobs request 360 minutes, but your platform's lower limit still applies.
 
